@@ -1,0 +1,14 @@
+{
+  "name": "erke-web",
+  "version": "1.5.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "二课助手网页版（静态托管 + 接口反代 + CAS 登录代理）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=16"
+  }
+}

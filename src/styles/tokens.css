@@ -1,0 +1,70 @@
+/* Material 3 设计令牌 —— 浅色主色 #2563EB */
+:root {
+  --md-primary: #2563eb;
+  --md-primary-hover: #1d4ed8;
+  --md-on-primary: #ffffff;
+  --md-primary-container: #dbeafe;
+  --md-on-primary-container: #1e3a8a;
+
+  --md-secondary: #0ea5e9;
+  --md-tertiary: #8b5cf6;
+
+  --md-surface: #ffffff;
+  --md-surface-1: #f8fafc;
+  --md-surface-2: #f1f5f9;
+  --md-surface-3: #e2e8f0;
+  --md-on-surface: #0f172a;
+  --md-on-surface-2: #475569;
+  --md-on-surface-3: #94a3b8;
+
+  --md-outline: #e2e8f0;
+  --md-error: #dc2626;
+  --md-error-container: #fee2e2;
+  --md-success: #16a34a;
+  --md-success-container: #dcfce7;
+  --md-warning: #d97706;
+  --md-warning-container: #fef3c7;
+
+  --radius-xs: 8px;
+  --radius-sm: 12px;
+  --radius-md: 16px;
+  --radius-lg: 20px;
+  --radius-xl: 26px;
+  --radius-full: 999px;
+
+  --shadow-1: 0 1px 2px rgba(15, 23, 42, 0.04), 0 2px 8px rgba(15, 23, 42, 0.04);
+  --shadow-2: 0 2px 6px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.07);
+  --shadow-3: 0 8px 30px rgba(15, 23, 42, 0.12);
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+
+  --tabbar-h: 62px;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+}
+
+html[data-theme='dark'] {
+  --md-primary: #60a5fa;
+  --md-primary-hover: #93c5fd;
+  --md-on-primary: #0b1220;
+  --md-primary-container: #1e3a8a;
+  --md-on-primary-container: #dbeafe;
+
+  --md-surface: #0f172a;
+  --md-surface-1: #131c2e;
+  --md-surface-2: #1a2438;
+  --md-surface-3: #243146;
+  --md-on-surface: #e8eef8;
+  --md-on-surface-2: #a9b6c9;
+  --md-on-surface-3: #6b7a91;
+
+  --md-outline: #253247;
+  --md-error-container: #451a1a;
+  --md-success-container: #14331f;
+  --md-warning-container: #3a2a10;
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-2: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --shadow-3: 0 10px 36px rgba(0, 0, 0, 0.5);
+}
