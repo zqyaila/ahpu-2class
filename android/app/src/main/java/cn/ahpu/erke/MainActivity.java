@@ -12,6 +12,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CasLoginPlugin.class);
         registerPlugin(SystemAlarmPlugin.class);
         registerPlugin(QrScanPlugin.class);
+        registerPlugin(AppUpdatePlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

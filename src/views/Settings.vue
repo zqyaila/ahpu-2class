@@ -7,8 +7,49 @@ import { settings, resetSettings, humanMinutes } from '@/store/settings'
 import { currentAccount, setAccountProfile } from '@/store/account'
 import { extractColleges, knownOrgNames } from '@/data/colleges'
 import { ensureChannel, pendingList as fetchPending, type PendingItem } from '@/notify'
+import { fetchLatestRelease, compareVersion, formatSize } from '@/api/update'
+import { registerPlugin } from '@capacitor/core'
+import pkg from '../../package.json'
 
 const router = useRouter()
+const APP_VERSION = pkg.version
+const AppUpdate = registerPlugin<any>('AppUpdate')
+
+/* ---------- 检查更新 ---------- */
+const checking = ref(false)
+
+async function doCheckUpdate() {
+  if (checking.value) return
+  checking.value = true
+  try {
+    const r = await fetchLatestRelease()
+    if (!r) {
+      alert('检查失败，请确认网络可用后重试')
+      return
+    }
+    if (compareVersion(r.version, APP_VERSION) <= 0) {
+      alert(`已是最新版本 v${APP_VERSION}`)
+      return
+    }
+
+    const size = formatSize(r.size)
+    const notes = r.notes ? `\n\n${r.notes.slice(0, 500)}` : ''
+    const go = confirm(
+      `发现新版本 v${r.version}${size ? `（${size}）` : ''}${notes}\n\n是否前往下载？`
+    )
+    if (!go) return
+
+    if (Capacitor.isNativePlatform()) {
+      await AppUpdate.openUrl({ url: r.apkUrl })
+    } else {
+      window.open(r.apkUrl, '_blank')
+    }
+  } catch (e: any) {
+    alert(e?.message || '检查更新失败')
+  } finally {
+    checking.value = false
+  }
+}
 
 const XQ_OPTIONS = ['本部', '国际工程师学院']
 const MXDX_OPTIONS = ['全体学生', '内部成员', '自定义']
@@ -325,6 +366,10 @@ function doReset() {
           <span>账号管理</span>
           <span class="arrow">›</span>
         </button>
+        <button class="link-row" :disabled="checking" @click="doCheckUpdate">
+          <span>检查更新</span>
+          <span class="arrow">{{ checking ? '检查中…' : `v${APP_VERSION}` }}</span>
+        </button>
         <button class="link-row danger" @click="doReset">
           <span>恢复默认设置</span>
           <span class="arrow">›</span>
@@ -332,7 +377,7 @@ function doReset() {
       </section>
 
       <p class="about">
-        二课助手 v3.6<br />
+        二课助手 v{{ APP_VERSION }}<br />
         非官方客户端，数据来自安徽工程大学第二课堂系统<br />
         登录信息仅存储在本机
       </p>
