@@ -145,6 +145,12 @@ function logout() {
     </section>
 
     <div class="menu card">
+      <button class="mi" @click="go('/orgs')">
+        <span class="mi-ic">🏫</span>
+        <span class="mi-t">我的组织</span>
+        <span class="mi-x">班级 · 部门</span>
+        <span class="arrow">›</span>
+      </button>
       <button class="mi" @click="go('/accounts')">
         <span class="mi-ic">👤</span>
         <span class="mi-t">账号管理</span>
@@ -166,7 +172,7 @@ function logout() {
     </div>
 
     <button class="logout" @click="logout">退出当前账号</button>
-    <p class="ver">二课助手 v3.7 · 数据来自学校系统，仅供个人查询</p>
+    <p class="ver">二课助手 v3.8 · 数据来自学校系统，仅供个人查询</p>
   </div>
 </template>
 

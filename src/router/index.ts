@@ -11,6 +11,8 @@ const routes: RouteRecordRaw[] = [
   { path: '/detail/:acid', component: () => import('@/views/Detail.vue'), meta: { tab: false } },
   { path: '/settings', component: () => import('@/views/Settings.vue'), meta: { tab: false } },
   { path: '/accounts', component: () => import('@/views/Accounts.vue'), meta: { tab: false } },
+  { path: '/orgs', component: () => import('@/views/Orgs.vue'), meta: { tab: false } },
+  { path: '/org/:zzbh', component: () => import('@/views/OrgDetail.vue'), meta: { tab: false } },
   { path: '/my', component: () => import('@/views/MyActivities.vue'), meta: { tab: false } },
   { path: '/evaluate/:acid', component: () => import('@/views/Evaluate.vue'), meta: { tab: false } }
 ]

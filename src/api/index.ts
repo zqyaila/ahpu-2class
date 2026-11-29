@@ -259,6 +259,68 @@ export function relativeFromNow(target: Date | null): string {
  * 学时总览。data: { xh, xzb, hdnum, xm, zjf, jf, nj, avatar, hdrc[] }
  * hdnum=参与活动数，jf=积分，hdrc=活动日程（含 SPZT 审核状态）
  */
+/* ---------------- 组织 ---------------- */
+
+export interface MyOrg {
+  zzbh: string
+  zzmc: string
+  zzlogo?: string
+}
+
+/** 我加入的组织。接口末尾会带一个全 null 的占位对象，要过滤掉 */
+export async function getMyOrgs(): Promise<MyOrg[]> {
+  const resp = await req<ApiResp<any[]>>('/wxController/userOrg', {
+    params: { userId: currentUid.value, hasRole: 1, type: 1 },
+    cookie: currentCookie.value
+  })
+  const arr = Array.isArray(resp.data) ? resp.data : []
+  return arr
+    .filter((o: any) => o && o.zzbh && o.zzmc)
+    .map((o: any) => ({
+      zzbh: String(o.zzbh),
+      zzmc: String(o.zzmc),
+      zzlogo: o.zzlogo || ''
+    }))
+}
+
+/** 组织详情。isAdmin 由服务端判定，决定能否看全班成绩单 */
+export async function getOrgDetail(zzbh: string): Promise<any | null> {
+  const resp = await req<ApiResp<any>>('/zzglNewService/orgDetail', {
+    params: { zzbh, token: currentUid.value },
+    cookie: currentCookie.value
+  })
+  return resp.data || null
+}
+
+/** 组织成员：mem 里 JSMC 是职务（班长/团支书/辅导员/学生） */
+export async function getOrgMembers(
+  zzbh: string,
+  pageIndex = 0
+): Promise<{ mem: any[]; auth: any[] }> {
+  const resp = await req<ApiResp<{ mem: any[]; auth: any[] }>>('/wxController/orgMem', {
+    params: { userId: currentUid.value, zzbh, pageIndex },
+    cookie: currentCookie.value
+  })
+  return {
+    mem: Array.isArray(resp.data?.mem) ? resp.data!.mem : [],
+    auth: Array.isArray(resp.data?.auth) ? resp.data!.auth : []
+  }
+}
+
+/**
+ * 班级二课成绩单。
+ * 返回项无排名字段，需要前端按 ALLXS（总学时）排序。
+ * 字段：XH 学号 / XM 姓名 / SUMXS 基础 / SUMFZXS 发展 / ALLXS 总计
+ */
+export async function getOrgScores(zzbh: string, page = 0): Promise<any[]> {
+  const resp = await req<ApiResp<any[]>>('/stuInfoService/getOrgCj', {
+    method: 'POST',
+    form: { page: String(page), zzbh, userId: currentUid.value },
+    cookie: currentCookie.value
+  })
+  return Array.isArray(resp.data) ? resp.data : []
+}
+
 export async function getMem(): Promise<any> {
   const resp = await req<ApiResp<any>>('/userService/getMem', {
     method: 'POST',

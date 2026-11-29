@@ -158,6 +158,10 @@ function applyTheme(t: 'light' | 'dark' | 'auto') {
   if (meta) meta.setAttribute('content', dark ? '#0f172a' : '#2563EB')
 }
 
+/* 折叠状态：默认收起，避免一屏塞满标签 */
+const showFilter = ref(false)
+const showPending = ref(false)
+
 const filterDesc = computed(() => {
   const p: string[] = []
   if (myColleges.value.length) p.push(myColleges.value.join('、'))
@@ -192,9 +196,16 @@ function doReset() {
         </div>
         <p class="sec-desc">{{ filterDesc }}</p>
 
+        <button class="fold-row" @click="showFilter = !showFilter">
+          <span class="fold-text">筛选条件</span>
+          <span class="fold-val">{{ myColleges.length ? `${myColleges.length} 个学院` : '不限学院' }}</span>
+          <svg class="fold-chev" :class="{ open: showFilter }" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+
+        <div v-show="showFilter" class="fold-body">
         <div class="field">
           <label>我的学院<span class="hint-inline">可多选</span></label>
-          <div class="chips">
+          <div class="chips chips-scroll">
             <button
               v-for="c in collegeOptions"
               :key="c"
@@ -241,6 +252,7 @@ function doReset() {
           </div>
           <span class="hint">不选表示不限对象</span>
         </div>
+        </div>
       </section>
 
       <!-- 通知 -->
@@ -269,24 +281,34 @@ function doReset() {
           </button>
         </div>
 
-        <div v-if="perm === 'granted'" class="pending-box">
-          <div class="pending-hd">
-            <span>待触发提醒 · {{ pendings.length }} 条</span>
-            <button class="mini" :disabled="pendingLoading" @click="refreshPending">
-              {{ pendingLoading ? '…' : '刷新' }}
-            </button>
-          </div>
-          <p v-if="!pendings.length" class="pending-empty">
-            暂无排期。到活动详情页点右上角铃铛设置提醒。
-          </p>
-          <div v-else class="pending-items">
-            <div v-for="p in pendings.slice(0, 6)" :key="p.id" class="pending-item">
-              <span class="pi-t ellipsis">{{ p.title }}</span>
-              <span class="pi-time">{{ fmtAt(p.at) }}</span>
+        <div v-if="perm === 'granted'">
+          <button class="fold-row" @click="showPending = !showPending">
+            <span class="fold-text">待触发提醒</span>
+            <span class="fold-val">{{ pendings.length }} 条</span>
+            <svg class="fold-chev" :class="{ open: showPending }" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+
+          <div v-show="showPending" class="fold-body">
+            <div class="pending-box">
+              <div class="pending-hd">
+                <span>已排期</span>
+                <button class="mini" :disabled="pendingLoading" @click="refreshPending">
+                  {{ pendingLoading ? '…' : '刷新' }}
+                </button>
+              </div>
+              <p v-if="!pendings.length" class="pending-empty">
+                暂无排期。到活动详情页点右上角铃铛设置提醒。
+              </p>
+              <div v-else class="pending-items">
+                <div v-for="p in pendings.slice(0, 6)" :key="p.id" class="pending-item">
+                  <span class="pi-t ellipsis">{{ p.title }}</span>
+                  <span class="pi-time">{{ fmtAt(p.at) }}</span>
+                </div>
+                <p v-if="pendings.length > 6" class="pending-empty">
+                  还有 {{ pendings.length - 6 }} 条…
+                </p>
+              </div>
             </div>
-            <p v-if="pendings.length > 6" class="pending-empty">
-              还有 {{ pendings.length - 6 }} 条…
-            </p>
           </div>
         </div>
 
@@ -440,6 +462,63 @@ function doReset() {
   margin: 4px 0 12px;
   font-size: 11.5px;
   color: var(--md-on-surface-3);
+}
+
+/* 折叠行：默认收起，减少一屏的信息量 */
+.fold-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 0 5px;
+  font-size: 12.5px;
+  color: var(--md-on-surface-2);
+  text-align: left;
+}
+
+.fold-text {
+  flex: none;
+  font-weight: 600;
+}
+
+.fold-val {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--md-on-surface-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fold-chev {
+  flex: none;
+  color: var(--md-on-surface-3);
+  transition: transform 0.2s;
+}
+
+.fold-chev.open {
+  transform: rotate(180deg);
+}
+
+.fold-body {
+  padding-top: 6px;
+  animation: foldIn 0.18s ease;
+}
+
+@keyframes foldIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+/* 学院标签较多时在内部滚动，不把页面撑长 */
+.chips-scroll {
+  max-height: 128px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .field {

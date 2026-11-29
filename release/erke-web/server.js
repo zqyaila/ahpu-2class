@@ -106,9 +106,17 @@ function rewriteLocation(loc) {
   return loc
 }
 
-/** 去掉 Cookie 的 domain/secure，否则 localhost 下浏览器会丢弃 */
+/**
+ * 修整上游的 Set-Cookie，否则 localhost 下浏览器会整条丢弃：
+ * - domain= 与当前域不符 → 丢
+ * - Secure 但当前是 http → 丢
+ * - SameSite=None 必须搭配 Secure，去掉 Secure 后浏览器会直接拒绝整条
+ */
 function sanitizeCookie(c) {
-  return c.replace(/;\s*domain=[^;]*/gi, '').replace(/;\s*secure/gi, '')
+  return c
+    .replace(/;\s*domain=[^;]*/gi, '')
+    .replace(/;\s*secure/gi, '')
+    .replace(/;\s*samesite=none/gi, '')
 }
 
 /* ---------------- 代理 ---------------- */
@@ -120,7 +128,15 @@ function proxy(req, res, target) {
   const headers = Object.assign({}, req.headers)
   headers.host = target.up.host
   headers.origin = `${target.up.proto}://${target.up.host}`
-  headers.referer = `${target.up.proto}://${target.up.host}/`
+  // 只把域名换成上游，保留原始路径——整段覆盖会丢掉 CAS 回跳所需的 referer 路径
+  if (headers.referer) {
+    headers.referer = headers.referer.replace(
+      /^https?:\/\/[^/]+/i,
+      `${target.up.proto}://${target.up.host}`
+    )
+  } else {
+    headers.referer = `${target.up.proto}://${target.up.host}/`
+  }
   // 不向上游要压缩，避免 content-encoding 与改写冲突
   delete headers['accept-encoding']
 
@@ -147,8 +163,14 @@ function proxy(req, res, target) {
       delete h['transfer-encoding']
 
       if (VERBOSE) {
+        let extra = ''
+        // 302 的去向是排查登录问题的关键，打印出来
+        if (h.location) extra += `  → ${String(h.location).slice(0, 120)}`
+        if (Array.isArray(h['set-cookie']) && h['set-cookie'].length) {
+          extra += `  [cookie: ${h['set-cookie'].map((c) => String(c).split('=')[0]).join(',')}]`
+        }
         console.log(
-          `  ${req.method} ${target.path} -> ${target.up.host} ${upRes.statusCode} (${Date.now() - started}ms)`
+          `  ${req.method} ${target.path} -> ${target.up.host} ${upRes.statusCode}${extra} (${Date.now() - started}ms)`
         )
       }
 
