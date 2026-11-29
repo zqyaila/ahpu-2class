@@ -45,12 +45,39 @@ function isLead(role: string) {
   return s.includes('辅导员') || s.includes('班长') || s.includes('团支书')
 }
 
+/**
+ * getOrgCj 每页 20 条，只取第 0 页会漏人（班级常有 30+ 人）。
+ * 循环翻页直到返回空或不足一页；上限 20 页防死循环。
+ */
+async function loadAllScores() {
+  const all: any[] = []
+  for (let p = 0; p < 20; p++) {
+    const page = await getOrgScores(zzbh, p)
+    if (!page.length) break
+    all.push(...page)
+    if (page.length < 20) break
+  }
+  scores.value = all
+}
+
+/** 成员同理，orgMem 也是分页的 */
+async function loadAllMembers() {
+  const all: any[] = []
+  for (let p = 0; p < 20; p++) {
+    const r = await getOrgMembers(zzbh, p)
+    if (!r.mem.length) break
+    all.push(...r.mem)
+    if (r.mem.length < 20) break
+  }
+  members.value = all
+}
+
 async function loadScores() {
   if (scoreLoading.value) return
   scoreLoading.value = true
   scoreError.value = ''
   try {
-    scores.value = await getOrgScores(zzbh)
+    await loadAllScores()
   } catch (e: any) {
     if (e?.name === 'SessionExpiredError') {
       router.replace({ path: '/login', query: { auto: '1', redirect: route.fullPath } })
@@ -67,10 +94,11 @@ async function load() {
   try {
     const [d, m] = await Promise.all([
       getOrgDetail(zzbh).catch(() => null),
-      getOrgMembers(zzbh).catch(() => ({ mem: [], auth: [] }))
+      loadAllMembers().catch(() => {
+        members.value = []
+      })
     ])
     info.value = d
-    members.value = m.mem
     if (d?.isAdmin) loadScores()
   } catch (e: any) {
     if (e?.name === 'SessionExpiredError') {
