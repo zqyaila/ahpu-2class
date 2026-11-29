@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getOrgDetail, getOrgMembers, getOrgScores } from '@/api'
+import { currentAccount as acc } from '@/store/account'
 
 const route = useRoute()
 const router = useRouter()
@@ -31,14 +32,87 @@ const sortedMembers = computed(() => {
 })
 
 /**
- * 成绩单：接口本身没有名次，按总学时降序后自己编号。
- * ALLXS 总学时 / SUMXS 基础 / SUMFZXS 发展
+ * 二课成绩结算规则（学校口径）：
+ * 基础、发展分别独立排名，按名次分档给分 —— 前 20% 得 95，20~50% 得 85，
+ * 50~80% 得 75，末 20% 得 65；再按 基础 60% + 发展 40% 加权成二课成绩。
+ * 例：基础 95、发展 85 → 95×0.6 + 85×0.4 = 91。
  */
-const ranked = computed(() =>
-  [...scores.value]
-    .sort((a, b) => (Number(b.ALLXS) || 0) - (Number(a.ALLXS) || 0))
-    .map((s, i) => ({ ...s, rank: i + 1 }))
-)
+function tierScore(rank: number, total: number): number {
+  const p20 = Math.ceil(total * 0.2)
+  const p50 = Math.ceil(total * 0.5)
+  const p80 = Math.ceil(total * 0.8)
+  if (rank <= p20) return 95
+  if (rank <= p50) return 85
+  if (rank <= p80) return 75
+  return 65
+}
+
+/** 按学时值排名，同分同名次（1、1、3），避免同一学时被切进不同档 */
+function rankByValue(list: any[], key: string): Map<string, number> {
+  const sorted = [...list].sort((a, b) => (Number(b[key]) || 0) - (Number(a[key]) || 0))
+  const out = new Map<string, number>()
+  let lastVal: number | null = null
+  let lastRank = 0
+  sorted.forEach((s, i) => {
+    const v = Number(s[key]) || 0
+    if (lastVal === null || v !== lastVal) {
+      lastRank = i + 1
+      lastVal = v
+    }
+    out.set(s.XH, lastRank)
+  })
+  return out
+}
+
+/** 成绩单：接口只给学时，名次与二课成绩都在前端算（接口无排名字段） */
+const settled = computed(() => {
+  const list = scores.value
+  const n = list.length
+  if (!n) return []
+  const baseRk = rankByValue(list, 'SUMXS')
+  const devRk = rankByValue(list, 'SUMFZXS')
+
+  const rows = list.map((s: any) => {
+    const br = baseRk.get(s.XH) || n
+    const dr = devRk.get(s.XH) || n
+    const bs = tierScore(br, n)
+    const ds = tierScore(dr, n)
+    return {
+      ...s,
+      br,
+      dr,
+      bs,
+      ds,
+      gradeRank: 0,
+      total: Math.round((bs * 0.6 + ds * 0.4) * 10) / 10
+    }
+  })
+
+  const sorted = rows.sort((a, b) => b.total - a.total)
+  let lastTotal = -1
+  let lastRank = 0
+  sorted.forEach((r, i) => {
+    if (r.total !== lastTotal) {
+      lastRank = i + 1
+      lastTotal = r.total
+    }
+    r.gradeRank = lastRank
+  })
+  return sorted
+})
+
+/** 分档人数提示，让人能对照规则看出自己落在哪一档 */
+const tierHint = computed(() => {
+  const n = scores.value.length
+  if (n < 2) return ''
+  const a = Math.ceil(n * 0.2)
+  const b = Math.ceil(n * 0.5)
+  const c = Math.ceil(n * 0.8)
+  const seg = (from: number, to: number) => (to > from ? `${from}–${to} 名` : `${from} 名`)
+  return `本班 ${n} 人：${seg(1, a)} 95 分 · ${seg(a + 1, b)} 85 分 · ${seg(b + 1, c)} 75 分 · 第 ${c + 1} 名起 65 分`
+})
+
+const myXh = computed(() => String(acc.value?.xh || ''))
 
 function isLead(role: string) {
   const s = String(role || '')
@@ -176,30 +250,35 @@ onMounted(load)
 
           <div v-else-if="scoreError" class="tip-line">{{ scoreError }}</div>
 
-          <div v-else-if="!ranked.length" class="tip-line">暂无成绩数据</div>
+          <div v-else-if="!settled.length" class="tip-line">暂无成绩数据</div>
 
           <div v-else class="score-list">
             <div class="score-hd">
-              <span class="col-rk">名次</span>
-              <span class="col-who">学生</span>
-              <span class="col-num">总学时</span>
+              <span class="col-rk">成绩<br />名次</span>
+              <span class="col-who">学生<span class="col-sub">学识名次</span></span>
+              <span class="col-num">二课成绩</span>
             </div>
             <div
-              v-for="s in ranked"
+              v-for="s in settled"
               :key="s.XH"
               class="score-row"
-              :class="{ top: s.rank <= 3 }"
+              :class="{ top: s.gradeRank <= 3, me: myXh && s.XH === myXh }"
             >
-              <span class="rk" :class="`r${s.rank}`">{{ s.rank }}</span>
+              <span class="rk" :class="`r${s.gradeRank}`">{{ s.gradeRank }}</span>
               <div class="who">
-                <strong>{{ s.XM }}</strong>
-                <span>{{ s.XH }}</span>
+                <strong>
+                  {{ s.XM }}
+                  <em v-if="myXh && s.XH === myXh" class="me-tag">我</em>
+                </strong>
+                <span>基 {{ s.SUMXS }} 第{{ s.br }} · 发 {{ s.SUMFZXS }} 第{{ s.dr }}</span>
               </div>
               <div class="nums">
-                <strong>{{ s.ALLXS }}</strong>
-                <span>基 {{ s.SUMXS }} · 发 {{ s.SUMFZXS }}</span>
+                <strong>{{ s.total }}</strong>
+                <span>{{ s.bs }} / {{ s.ds }}</span>
               </div>
             </div>
+            <p class="rule">{{ tierHint }}</p>
+            <p class="rule sub">二课成绩 = 基础得分 × 60% + 发展得分 × 40%；名次下方为两科学时与各自学识排名。</p>
           </div>
         </div>
       </template>
@@ -435,11 +514,21 @@ onMounted(load)
 }
 
 .col-rk {
-  width: 34px;
+  width: 38px;
+  line-height: 1.25;
 }
 
 .col-who {
   flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.col-sub {
+  font-weight: 500;
+  color: var(--md-on-surface-3);
+  opacity: 0.85;
 }
 
 .col-num {
@@ -457,9 +546,13 @@ onMounted(load)
   background: color-mix(in srgb, var(--md-primary) 4%, transparent);
 }
 
+.score-row.me {
+  background: color-mix(in srgb, var(--md-primary) 9%, transparent);
+}
+
 .rk {
   flex: none;
-  width: 34px;
+  width: 38px;
   font-size: 13px;
   font-weight: 800;
   color: var(--md-on-surface-3);
@@ -516,5 +609,32 @@ onMounted(load)
   font-size: 10px;
   color: var(--md-on-surface-3);
   font-variant-numeric: tabular-nums;
+}
+
+.me-tag {
+  font-style: normal;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  margin-left: 4px;
+  border-radius: var(--radius-full);
+  background: var(--md-primary);
+  color: #fff;
+  vertical-align: 1px;
+}
+
+.rule {
+  margin: 0;
+  padding: 10px 13px;
+  border-top: 1px solid var(--md-outline);
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--md-on-surface-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.rule.sub {
+  padding-top: 0;
+  border-top: none;
 }
 </style>
