@@ -1,13 +1,47 @@
 <script setup lang="ts">
-import { ref, computed, reactive, onMounted, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import ActivityCard from '@/components/ActivityCard.vue'
-import { getActivities, filterActivities, parseTime, type ListType } from '@/api'
+import { getActivities, filterActivities, parseTime, relativeFromNow, type ListType } from '@/api'
 import type { Activity } from '@/api/types'
 import { settings } from '@/store/settings'
 import { currentAccount, setAccountProfile } from '@/store/account'
 import { rememberOrgNames, inferCollege } from '@/data/colleges'
 import { getUserDetail, activitySignInOut, signContentExpireAt } from '@/api'
+import { saveSignCode } from '@/store/signcode'
+import {
+  allFavorites,
+  removeFavorite,
+  setAutoEnrol,
+  toggleFavorite,
+  type Favorite
+} from '@/store/favorite'
+import {
+  activeType,
+  lists,
+  pages,
+  states,
+  ignoreFilter,
+  savedScroll,
+  type TabKey
+} from '@/store/homeState'
+import {
+  soonList,
+  soonState,
+  soonScanned,
+  soonExhausted,
+  soonError,
+  scanSoon,
+  soonStale
+} from '@/store/soon'
+import { maybePromptKeepAlive } from '@/keepalive'
+import {
+  scheduleNative,
+  cancelNativeSchedule,
+  canScheduleExact,
+  syncBackgroundResults,
+  NATIVE
+} from '@/autoEnrol'
 import { Capacitor, registerPlugin } from '@capacitor/core'
 
 /** 原生扫码插件（zxing-android-embedded 封装） */
@@ -15,15 +49,30 @@ const QrScan = registerPlugin<any>('QrScan')
 
 const router = useRouter()
 
-const tabs: { key: ListType; label: string; hint: string }[] = [
+/**
+ * 前两个走服务端分页，后两个是本地数据：
+ * 收藏来自 localStorage，即将报名来自「全部活动」的扫描缓存（也不额外请求接口）
+ */
+const tabs: { key: TabKey; label: string; hint: string }[] = [
   { key: 3, label: '可报名', hint: '当前可报名，按发布时间排序' },
-  { key: 0, label: '全部活动', hint: '全校最新发布' }
+  { key: 0, label: '全部活动', hint: '全校最新发布' },
+  { key: 'fav', label: '我的收藏', hint: '收藏的活动，可开启开抢自动报名' },
+  { key: 'soon', label: '即将报名', hint: '全校还没到报名时间的活动' }
 ]
 
-const activeType = ref<ListType>(3)
-const lists = reactive<Record<number, Activity[]>>({ 3: [], 0: [], 5: [] })
-const pages = reactive<Record<number, number>>({ 3: 0, 0: 0, 5: 0 })
-const states = reactive<Record<number, 'idle' | 'loading' | 'nomore'>>({ 3: 'idle', 0: 'idle', 5: 'idle' })
+function isRemote(t: TabKey): t is ListType {
+  return typeof t === 'number'
+}
+
+const isFavTab = computed(() => activeType.value === 'fav')
+const isSoonTab = computed(() => activeType.value === 'soon')
+/** 走服务端分页的栏目 */
+const isServerTab = computed(() => isRemote(activeType.value))
+/** 参与筛选的栏目：服务端列表和全校扫描结果用同一套筛选条件 */
+const filterableTab = computed(() => isServerTab.value || isSoonTab.value)
+
+/** 当前栏目的说明文案（写在脚本里，模板里的内联箭头推断不出类型） */
+const activeHint = computed(() => tabs.find((t) => t.key === activeType.value)?.hint || '')
 const errorMsg = ref('')
 const sentinel = ref<HTMLElement | null>(null)
 let observer: IntersectionObserver | null = null
@@ -36,11 +85,11 @@ const myColleges = computed<string[]>(() => {
   return a.college ? [a.college] : []
 })
 
-/** 临时忽略筛选（只影响当前页面，不改设置） */
-const ignoreFilter = ref(false)
-
-const shown = computed(() => {
-  const raw = lists[activeType.value] || []
+/** 服务端列表：按筛选条件过滤后按发布时间倒序 */
+const remoteShown = computed(() => {
+  const t = activeType.value
+  if (!isRemote(t)) return []
+  const raw = lists[t] || []
   const filtered = ignoreFilter.value
     ? raw
     : filterActivities(raw, settings, myColleges.value)
@@ -51,13 +100,66 @@ const shown = computed(() => {
   })
 })
 
-/** 已从服务端拉取的原始条数（未筛选） */
-const rawCount = computed(() => (lists[activeType.value] || []).length)
+/** 收藏数据放 localStorage，改动后 bump 一次触发重算（切 tab、增删、开关都要） */
+const favTick = ref(0)
+
+const favItems = computed(() => {
+  favTick.value
+  return allFavorites()
+})
+
+/** acid → 收藏项，模板里要判断某条是否已收藏、自动报名开没开 */
+const favMap = computed(() => {
+  const m = new Map<string, Favorite>()
+  for (const f of favItems.value) m.set(f.acid, f)
+  return m
+})
+
+/** 全校即将报名：与其它栏目同一套筛选条件，按开抢时间升序（最近要抢的排最前） */
+const soonShown = computed(() => {
+  const filtered = ignoreFilter.value
+    ? soonList.value
+    : filterActivities(soonList.value, settings, myColleges.value)
+  return [...filtered].sort(
+    (a, b) =>
+      (parseTime(a.enrolstartdatetime)?.getTime() || 0) -
+      (parseTime(b.enrolstartdatetime)?.getTime() || 0)
+  )
+})
+
+/** 空态与计数统一看这个 */
+const shown = computed<Activity[]>(() => {
+  if (isFavTab.value) return favItems.value.map((f) => f.snap)
+  if (isSoonTab.value) return soonShown.value
+  return remoteShown.value
+})
+
+/** 当前栏目的总数（筛选前）：服务端=已拉取条数，收藏=收藏数，即将报名=扫到的条数 */
+const rawCount = computed(() => {
+  if (isFavTab.value) return favItems.value.length
+  if (isSoonTab.value) return soonList.value.length
+  const t = activeType.value
+  return isRemote(t) ? (lists[t] || []).length : 0
+})
 /** 被筛选条件挡掉的条数 */
 const hiddenCount = computed(() => Math.max(0, rawCount.value - shown.value.length))
 
-const loadingFirst = computed(() => states[activeType.value] === 'loading' && !shown.value.length)
-const hasMore = computed(() => states[activeType.value] !== 'nomore')
+const loadingFirst = computed(() => {
+  if (isSoonTab.value) return soonState.value === 'loading' && !soonList.value.length
+  const t = activeType.value
+  return isRemote(t) && states[t] === 'loading' && !shown.value.length
+})
+const hasMore = computed(() => {
+  if (isSoonTab.value) return !soonExhausted.value
+  const t = activeType.value
+  return isRemote(t) ? states[t] !== 'nomore' : false
+})
+
+/** 模板里 states[x] / load(x) 需要一个确定的数字，本地 tab 时退回默认值（该分支不会渲染） */
+const curRemote = computed<ListType>(() => {
+  const t = activeType.value
+  return isRemote(t) ? t : 3
+})
 
 const filterSummary = computed(() => {
   if (!settings.filterEnabled) return '未启用筛选'
@@ -105,12 +207,22 @@ async function load(type: ListType, reset = false) {
   }
 }
 
-function switchTab(t: ListType) {
+function switchTab(t: TabKey) {
   if (activeType.value === t) return
   activeType.value = t
   // 切换 Tab 时恢复筛选，避免"查看全部"状态带到其它 Tab 造成误解
   ignoreFilter.value = false
-  if (!lists[t].length && states[t] !== 'nomore') load(t, true)
+  if (isRemote(t)) {
+    if (!lists[t].length && states[t] !== 'nomore') load(t, true)
+    return
+  }
+  if (t === 'soon') {
+    // 缓存还新鲜就直接用，切栏目不该卡一下
+    if (!soonList.value.length || soonStale()) scanSoon({ reset: true })
+    return
+  }
+  // 从详情页收藏回来，数据可能变了，每次切进来重读
+  favTick.value++
 }
 
 function open(a: Activity) {
@@ -122,7 +234,70 @@ function goSettings() {
 }
 
 function refresh() {
-  load(activeType.value, true)
+  const t = activeType.value
+  if (isRemote(t)) load(t, true)
+  else if (t === 'soon') scanSoon({ reset: true })
+  else favTick.value++
+}
+
+/* ---------- 收藏 / 自动报名 ---------- */
+function openFav(f: Favorite) {
+  router.push(`/detail/${f.acid}`)
+}
+
+/** 真正开始守一个活动的开抢：检查权限 + 排闹钟 */
+async function armAutoEnrol(f: Favorite) {
+  // 排不上精确闹钟就等于只能靠前台轮询，先把话说清楚
+  const exact = await canScheduleExact()
+  if (NATIVE && !exact) {
+    alert(
+      '系统还没允许「精确闹钟」，App 被关掉时可能赶不上开抢。\n' +
+        '可以到 系统设置 → 应用 → 二课助手 → 闹钟和提醒 里允许。'
+    )
+  }
+  // 悬浮窗 / 电池白名单 / 自启动没配齐时弹一次引导，配齐了就不再打扰
+  maybePromptKeepAlive()
+  await scheduleNative({ ...f, autoEnrol: true })
+}
+
+async function onAuto(f: Favorite, on: boolean) {
+  setAutoEnrol(f.acid, on)
+  favTick.value++
+
+  if (!on) {
+    await cancelNativeSchedule(f.acid)
+    return
+  }
+  await armAutoEnrol(f)
+}
+
+/** 即将报名栏目里直接收藏：这类活动都还没开抢，收藏即视为要自动报名 */
+async function favSoon(a: Activity) {
+  if (favMap.value.has(a.acid)) return
+  toggleFavorite(a, true)
+  favTick.value++
+  const f = allFavorites().find((x) => x.acid === a.acid)
+  if (f) await armAutoEnrol(f)
+}
+
+/** 即将报名栏目里对已收藏项的开关 */
+async function onAutoSoon(a: Activity, on: boolean) {
+  const f = favMap.value.get(a.acid)
+  if (f) await onAuto(f, on)
+}
+
+/** 距开抢还有多久，显示在卡片下方 */
+function openIn(a: Activity): string {
+  const t = parseTime(a.enrolstartdatetime)
+  if (!t) return ''
+  const rel = relativeFromNow(t)
+  return rel === '已到时间' ? '即将开抢' : `${rel}后开抢`
+}
+
+function onRemove(acid: string) {
+  removeFavorite(acid)
+  cancelNativeSchedule(acid)
+  favTick.value++
 }
 
 /* ---------- 扫码签到 ---------- */
@@ -162,6 +337,10 @@ async function handleScannedText(text: string) {
     return
   }
 
+  // 先存下来：即使这次签到失败（比如已经签过），回详情页还能把码调出来重扫
+  // 存原始文本而不是只存 content —— 复现时要原样编码，别人的扫码工具才能读到同样的东西
+  if (acid) saveSignCode(acid, content, text)
+
   const r = await activitySignInOut(content)
   alert(r.msg)
 
@@ -194,6 +373,10 @@ async function doScan() {
 }
 
 onMounted(async () => {
+  // 先把后台闹钟跑出来的结果合并进来，否则收藏列表还显示"等待报名"
+  await syncBackgroundResults()
+  favTick.value++
+
   // 老账号可能还没识别学院（旧版本只存了单数 college），进来补一次
   const acc = currentAccount.value
   if (acc && !acc.colleges?.length && !acc.college) {
@@ -207,19 +390,43 @@ onMounted(async () => {
       .catch(() => {})
   }
 
-  await load(activeType.value, true)
+  // 返回首页时接着上次的栏目走：有缓存就不重新请求，避免列表闪一下
+  const first = activeType.value
+  if (isRemote(first) && !lists[first].length) await load(first, true)
+  if (first === 'soon' && (!soonList.value.length || soonStale())) scanSoon({ reset: true })
+
   await nextTick()
   if (sentinel.value) {
     observer = new IntersectionObserver(
       (entries) => {
-        if (entries[0].isIntersecting && hasMore.value && states[activeType.value] === 'idle') {
-          load(activeType.value)
+        if (!entries[0].isIntersecting || !hasMore.value) return
+        const cur = activeType.value
+        if (isRemote(cur)) {
+          if (states[cur] === 'idle') load(cur)
+        } else if (cur === 'soon' && soonState.value !== 'loading') {
+          // 即将报名是边扫边找，继续往更早的活动翻
+          scanSoon({ pages: 2 })
         }
       },
       { rootMargin: '240px' }
     )
     observer.observe(sentinel.value)
   }
+
+  // 路由的 scrollBehavior 一般已经还原过位置；列表刚渲染完高度不够时会被截断，这里补一次
+  if (savedScroll.value > 0 && window.scrollY === 0) {
+    const y = savedScroll.value
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => window.scrollTo({ top: y, behavior: 'auto' }))
+    )
+  }
+})
+
+onBeforeUnmount(() => {
+  // 记下滚动位置；栏目和数据都在 store 里，返回时不会丢
+  savedScroll.value = window.scrollY || document.documentElement.scrollTop || 0
+  observer?.disconnect()
+  observer = null
 })
 
 // 从设置页返回时，筛选条件变化会通过 computed 自动生效
@@ -230,7 +437,7 @@ onMounted(async () => {
     <header class="hd">
       <div class="hd-left">
         <h1>第二课堂</h1>
-        <p>{{ tabs.find((t) => t.key === activeType)?.hint }}</p>
+        <p>{{ activeHint }}</p>
       </div>
       <div class="hd-right">
         <button class="icon-btn" aria-label="刷新" @click="refresh">
@@ -268,7 +475,7 @@ onMounted(async () => {
       </button>
     </div>
 
-    <div class="filter-line">
+    <div v-if="filterableTab" class="filter-line">
       <button class="filter-chip" @click="goSettings">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
         <span class="ellipsis">
@@ -308,17 +515,83 @@ onMounted(async () => {
     </div>
 
     <div v-else-if="!shown.length" class="empty">
-      <span class="emoji">🗂️</span>
-      <p>暂时没有符合条件的活动</p>
-      <button class="btn btn-ghost btn-sm" @click="goSettings">调整筛选</button>
+      <span class="emoji">{{ isFavTab ? '⭐' : isSoonTab ? '⏳' : '🗂️' }}</span>
+      <p v-if="isSoonTab">
+        {{
+          soonState === 'loading'
+            ? '正在查找即将报名的活动…'
+            : soonError || `最近 ${soonScanned} 条活动里没有还没到报名时间的`
+        }}
+      </p>
+      <p v-else-if="isFavTab">还没有收藏的活动</p>
+      <p v-else>暂时没有符合条件的活动</p>
+      <button v-if="isFavTab" class="btn btn-ghost btn-sm" @click="switchTab(3)">
+        去可报名列表看看
+      </button>
+      <button v-else-if="isSoonTab" class="btn btn-ghost btn-sm" @click="scanSoon({ reset: true })">
+        重新查找
+      </button>
+      <button v-else class="btn btn-ghost btn-sm" @click="goSettings">调整筛选</button>
+    </div>
+
+    <!-- 我的收藏：纯本地数据，每条带自动报名开关 -->
+    <div v-else-if="isFavTab" class="list">
+      <div v-for="f in favItems" :key="f.acid" class="fav-item">
+        <ActivityCard :a="f.snap" @open="openFav(f)" />
+        <div class="fav-bar">
+          <label class="sw">
+            <input
+              type="checkbox"
+              :checked="f.autoEnrol"
+              @change="onAuto(f, ($event.target as HTMLInputElement).checked)"
+            />
+            <span class="track"><i class="thumb" /></span>
+            <span class="lbl">开抢自动报名</span>
+          </label>
+          <span v-if="f.result" class="res" :class="{ ok: f.result.ok }">
+            {{ f.result.ok ? '已自动报名' : f.result.msg }}
+          </span>
+          <button class="rm" @click="onRemove(f.acid)">移除</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 即将报名：全校扫描结果，可就地收藏并挂牌自动报名 -->
+    <div v-else-if="isSoonTab" class="list">
+      <div v-for="a in soonShown" :key="a.acid" class="fav-item">
+        <ActivityCard :a="a" @open="open(a)" />
+        <div class="fav-bar">
+          <label v-if="favMap.has(a.acid)" class="sw">
+            <input
+              type="checkbox"
+              :checked="favMap.get(a.acid)?.autoEnrol"
+              @change="onAutoSoon(a, ($event.target as HTMLInputElement).checked)"
+            />
+            <span class="track"><i class="thumb" /></span>
+            <span class="lbl">开抢自动报名</span>
+          </label>
+          <button v-else class="fav-add" @click="favSoon(a)">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="m12 4 2.5 5.2 5.7.8-4.1 4 1 5.7-5.1-2.7-5.1 2.7 1-5.7-4.1-4 5.7-.8z"/></svg>
+            收藏并自动报名
+          </button>
+          <span class="soon-when">{{ openIn(a) }}</span>
+        </div>
+      </div>
+      <div ref="sentinel" class="sentinel">
+        <span v-if="soonState === 'loading'">查找中…</span>
+        <span v-else-if="soonExhausted">— 已扫描最近 {{ soonScanned }} 条活动 —</span>
+        <button v-else class="btn btn-ghost btn-sm" @click="scanSoon({ pages: 2 })">
+          继续往更早的活动找
+        </button>
+      </div>
     </div>
 
     <div v-else class="list">
-      <ActivityCard v-for="a in shown" :key="a.acid" :a="a" @open="open" />
+      <ActivityCard v-for="a in remoteShown" :key="a.acid" :a="a" @open="open" />
       <div ref="sentinel" class="sentinel">
-        <span v-if="states[activeType] === 'loading'">加载中…</span>
+        <span v-if="states[curRemote] === 'loading'">加载中…</span>
         <span v-else-if="!hasMore">— 已加载全部 {{ rawCount }} 条 —</span>
-        <button v-else class="btn btn-ghost btn-sm" @click="load(activeType)">加载更多</button>
+        <button v-else class="btn btn-ghost btn-sm" @click="load(curRemote)">加载更多</button>
       </div>
     </div>
   </div>
@@ -597,6 +870,106 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* 收藏项：卡片 + 下方一条自动报名操作栏 */
+.fav-item {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.fav-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 6px 2px;
+  font-size: 12px;
+  color: var(--md-on-surface-3);
+}
+
+/* 即将报名栏目里的「收藏并自动报名」：那里还没收藏，用按钮代替开关 */
+.fav-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--radius-full, 999px);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.soon-when {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--md-primary);
+}
+
+.sw {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.sw input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.track {
+  position: relative;
+  flex: none;
+  width: 34px;
+  height: 20px;
+  border-radius: 10px;
+  background: var(--md-outline);
+  transition: background 0.18s;
+}
+
+.thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.18s;
+}
+
+.sw input:checked + .track {
+  background: var(--md-primary);
+}
+
+.sw input:checked + .track .thumb {
+  transform: translateX(14px);
+}
+
+.lbl {
+  color: var(--md-on-surface-2);
+}
+
+.res {
+  color: var(--md-error);
+}
+
+.res.ok {
+  color: var(--md-primary);
+}
+
+.rm {
+  margin-left: auto;
+  padding: 4px 6px;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  color: var(--md-on-surface-3);
 }
 
 .sentinel {

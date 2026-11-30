@@ -4,8 +4,8 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <!-- 相机预览 -->
-    <com.journeyapps.barcodescanner.BarcodeView
+    <!-- 相机预览：自定义子类只解码取景框内区域，见 ScanBarcodeView -->
+    <cn.ahpu.erke.ScanBarcodeView
         android:id="@+id/barcode_view"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />

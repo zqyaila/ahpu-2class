@@ -13,6 +13,8 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SystemAlarmPlugin.class);
         registerPlugin(QrScanPlugin.class);
         registerPlugin(AppUpdatePlugin.class);
+        registerPlugin(AutoEnrolPlugin.class);
+        registerPlugin(KeepAlivePlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

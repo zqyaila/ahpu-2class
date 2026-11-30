@@ -353,6 +353,20 @@ function doReset() {
         </div>
       </section>
 
+      <!-- 保活 -->
+      <section class="card sec">
+        <div class="sec-hd">
+          <h2>后台保活</h2>
+        </div>
+        <p class="sec-desc">
+          开抢自动报名要 App 活到那一刻才有意义。这里管守护服务和几项系统授权。
+        </p>
+        <button class="link-row" @click="router.push('/keepalive')">
+          <span>保活设置</span>
+          <span class="arrow">›</span>
+        </button>
+      </section>
+
       <!-- 刷新 -->
       <section class="card sec">
         <div class="sec-hd">

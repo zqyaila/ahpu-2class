@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { getDetail, enrol, cancelEnrol, getPersonQdJl, parseTime, fmtTime, relativeFromNow, activityPhase } from '@/api'
+import { getDetail, enrol, cancelEnrol, getPersonQdJl, parseTime, fmtTime, relativeFromNow, activityPhase, signContentExpireAt } from '@/api'
 import type { ActivityDetail } from '@/api/types'
 import { settings, humanMinutes } from '@/store/settings'
 import { currentAccount } from '@/store/account'
 import { saveReminder, getReminder } from '@/store/reminder'
+import { getSignCode, removeSignCode } from '@/store/signcode'
+import type { SignCode } from '@/store/signcode'
 import { recordMyActivity, wuyuOf } from '@/store/myActivity'
 import { scheduleReminderDetailed, cancelReminder } from '@/notify'
+import { isFavorite, toggleFavorite, getFavorite, refreshSnapshot } from '@/store/favorite'
+import { scheduleNative, cancelNativeSchedule, canScheduleExact, NATIVE } from '@/autoEnrol'
+import { maybePromptKeepAlive } from '@/keepalive'
+import { renderQr } from '@/qr'
 import { Capacitor, registerPlugin } from '@capacitor/core'
 
 /** 系统闹钟兜底：国产 ROM 常拦截 AlarmManager，系统时钟最可靠 */
@@ -184,11 +190,94 @@ async function loadQd() {
   }
 }
 
+/* ---------- 已扫过的签到码 ---------- */
+const code = ref<SignCode | null>(null)
+const showQr = ref(false)
+const qrUrl = ref('')
+const qrErr = ref('')
+
+const codeExpire = computed(() => (code.value ? signContentExpireAt(code.value.content) : null))
+const codeExpired = computed(() => {
+  const e = codeExpire.value
+  return !!e && e.getTime() < Date.now()
+})
+
+const codeExpireText = computed(() => {
+  const e = codeExpire.value
+  if (!e) return ''
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(e.getMonth() + 1)}-${p(e.getDate())} ${p(e.getHours())}:${p(e.getMinutes())}`
+})
+
+async function openQr() {
+  if (!code.value) return
+  showQr.value = true
+  if (qrUrl.value) return
+  qrErr.value = ''
+  try {
+    // 优先原样编码扫到的原始文本。学校的签到码多为完整 URL（带 content 与 acid），
+    // 只编码 content token 的话，别人用微信扫只会看到一串数字、不会跳签到页
+    const payload = code.value.raw || code.value.content
+    qrUrl.value = await renderQr(payload, 720)
+  } catch (e: any) {
+    qrErr.value = e?.message || '生成二维码失败'
+  }
+}
+
+function dropCode() {
+  removeSignCode(acid)
+  code.value = null
+  qrUrl.value = ''
+  showQr.value = false
+  showToast('已清除本地签到码')
+}
+
+/* ---------- 收藏 / 自动报名 ---------- */
+const fav = ref(false)
+
+/** 还没到报名时间：收藏它多半就是为了抢，默认把自动报名也打开 */
+const upcomingEnrol = computed(() => activityPhase(ac.value).key === 'upcoming')
+
+async function toggleFav() {
+  const payload = { ...ac.value, acid }
+  const on = toggleFavorite(payload, upcomingEnrol.value)
+  fav.value = on
+
+  if (!on) {
+    await cancelNativeSchedule(acid)
+    showToast('已取消收藏')
+    return
+  }
+
+  const f = getFavorite(acid)
+  if (!f?.autoEnrol) {
+    showToast('已收藏')
+    return
+  }
+
+  const exact = await canScheduleExact()
+  if (!NATIVE) {
+    showToast('已收藏，开抢时自动报名（需 App 运行）')
+  } else if (exact) {
+    showToast('已收藏，开抢时自动报名')
+  } else {
+    showToast('已收藏并开启自动报名，但系统未允许精确闹钟，App 需保持运行')
+  }
+  // 首次开自动报名时提示补齐保活授权，配齐了就不再打扰
+  maybePromptKeepAlive()
+  await scheduleNative(f)
+}
+
 async function load() {
   loading.value = true
   errorMsg.value = ''
   try {
     detail.value = await getDetail(acid)
+    // 已收藏的话用最新数据刷新快照：主办方改过报名时间，闹钟也要跟着改
+    if (isFavorite(acid)) {
+      refreshSnapshot({ ...ac.value, acid })
+    }
+    fav.value = isFavorite(acid)
     // 若我已在该活动名单中，记录到本地"我的活动"，供学时看板统计
     if (myMember.value) {
       recordMyActivity({
@@ -209,6 +298,7 @@ async function load() {
 
     // 签到记录（失败不影响主流程）
     loadQd()
+    code.value = getSignCode(acid)
   } catch (e: any) {
     errorMsg.value = e?.message || '加载失败'
     if (e?.name === 'SessionExpiredError') {
@@ -354,6 +444,9 @@ onMounted(load)
       <button class="circle-btn" :class="{ on: remindOn }" @click="showRemind = true">
         <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 9.5a5.5 5.5 0 0 1 11 0c0 4 1.5 5.5 1.5 5.5H5s1.5-1.5 1.5-5.5Z"/><path d="M10 18.5a2 2 0 0 0 4 0"/></svg>
       </button>
+      <button class="circle-btn" :class="{ on: fav }" aria-label="收藏" @click="toggleFav">
+        <svg viewBox="0 0 24 24" width="19" height="19" :fill="fav ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3.8 2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8L3.6 9.9l5.8-.8L12 3.8Z"/></svg>
+      </button>
     </div>
 
     <div v-if="loading" class="loading-wrap">
@@ -431,6 +524,19 @@ onMounted(load)
           <div class="target-list">
             <span class="chip" v-for="(t, i) in detail.target" :key="i">{{ t || '不限' }}</span>
           </div>
+        </div>
+
+        <div v-if="code" class="code-card">
+          <span class="code-ico">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="3.5" width="6" height="6" rx="1"/><rect x="14.5" y="3.5" width="6" height="6" rx="1"/><rect x="3.5" y="14.5" width="6" height="6" rx="1"/><path d="M14.5 14.5h2.5v2.5h-2.5zM18.5 18.5H21M14.5 20.5v-1M20.5 14.5v1.5"/></svg>
+          </span>
+          <div class="code-main">
+            <strong>签到二维码</strong>
+            <span v-if="codeExpired">已过期 · {{ codeExpireText }}</span>
+            <span v-else-if="codeExpireText">有效期至 {{ codeExpireText }}</span>
+            <span v-else>已保存本次扫到的码</span>
+          </div>
+          <button class="code-btn" @click="openQr">查看</button>
         </div>
 
         <div v-if="qdCount > 0" class="qd-bar">
@@ -546,6 +652,34 @@ onMounted(load)
         <div class="sheet-btns">
           <button class="btn btn-ghost" @click="removeRemind">取消提醒</button>
           <button class="btn" @click="saveRemind">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 签到二维码 -->
+    <div v-if="showQr" class="sheet-mask" @click.self="showQr = false">
+      <div class="sheet">
+        <div class="sheet-hd">
+          <h3>签到二维码</h3>
+          <button class="sheet-x" @click="showQr = false">✕</button>
+        </div>
+
+        <div class="qr-wrap">
+          <p v-if="qrErr" class="qr-tip">{{ qrErr }}</p>
+          <template v-else-if="qrUrl">
+            <img :src="qrUrl" class="qr-img" alt="签到二维码" />
+            <p class="qr-tip" :class="{ bad: codeExpired }">
+              {{ codeExpired ? `此码已于 ${codeExpireText} 过期` : `有效期至 ${codeExpireText}` }}
+            </p>
+            <p v-if="code.raw" class="qr-sub">与你扫到的那张码完全一致，微信、系统相机也能扫</p>
+            <p v-else class="qr-sub">这条是旧版只存的内容串，重新扫一次可生成完整码</p>
+          </template>
+          <p v-else class="qr-tip">生成中…</p>
+        </div>
+
+        <div class="sheet-btns">
+          <button class="btn btn-ghost" @click="dropCode">清除记录</button>
+          <button class="btn" @click="showQr = false">关闭</button>
         </div>
       </div>
     </div>
@@ -839,6 +973,99 @@ onMounted(load)
   font-size: 11px;
   line-height: 1.5;
   color: var(--md-on-surface-2);
+}
+
+/* 已扫过的签到码 */
+.code-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 10px 0 4px;
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--md-surface-1);
+}
+
+.code-ico {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.code-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.code-main strong {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.code-main span {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--md-on-surface-3);
+}
+
+.code-btn {
+  flex: none;
+  padding: 6px 14px;
+  border-radius: var(--radius-full);
+  background: var(--md-primary);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.qr-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0 14px;
+}
+
+/* 白底是必须的：二维码在深色背景下对比度不足，扫码器读不出。
+   内边距也算静区的一部分，不能小于 12px */
+.qr-img {
+  width: 240px;
+  height: 240px;
+  max-width: 72vw;
+  max-height: 72vw;
+  padding: 12px;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.qr-tip {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--md-on-surface-3);
+  text-align: center;
+}
+
+.qr-tip.bad {
+  color: var(--md-error);
+}
+
+.qr-sub {
+  margin: -2px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--md-on-surface-3);
+  text-align: center;
+  opacity: 0.85;
 }
 
 .block {

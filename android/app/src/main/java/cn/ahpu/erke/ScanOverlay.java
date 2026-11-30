@@ -2,6 +2,7 @@ package cn.ahpu.erke;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -31,11 +32,15 @@ public class ScanOverlay extends View {
     private float progress = 0f;
     private ValueAnimator animator;
 
+    /**
+     * 蒙层、挖洞、四角都是静态的，缓存成位图。
+     * 原来每帧都在软件图层上重画全屏蒙层 + CLEAR 混合 + 阴影模糊，
+     * 1080×2400 的 60fps 全屏合成很吃 CPU，会和解码线程抢资源、拖慢识别。
+     */
+    private Bitmap staticLayer;
+
     public ScanOverlay(Context context, AttributeSet attrs) {
         super(context, attrs);
-
-        // CLEAR 混合模式需要软件图层
-        setLayerType(LAYER_TYPE_SOFTWARE, null);
 
         maskPaint.setColor(0xB3000000);
 
@@ -48,11 +53,36 @@ public class ScanOverlay extends View {
 
         linePaint.setColor(BLUE);
         linePaint.setStrokeWidth(dp(2.5f));
-        linePaint.setShadowLayer(dp(9f), 0, 0, 0xAA2563EB);
+        // setShadowLayer 在软件层每帧都要做一次模糊，很贵；改用渐变光带模拟发光
     }
 
     private float dp(float v) {
         return v * getResources().getDisplayMetrics().density;
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        buildStaticLayer(w, h);
+    }
+
+    /** 把蒙层、挖洞、四角一次性画进位图，之后每帧只贴图 */
+    private void buildStaticLayer(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+
+        if (staticLayer != null && !staticLayer.isRecycled()) staticLayer.recycle();
+        staticLayer = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(staticLayer);
+
+        float size = Math.min(w, h) * 0.68f;
+        float left = (w - size) / 2f;
+        float top = (h - size) / 2f;
+        frame.set(left, top, left + size, top + size);
+
+        c.drawRect(0, 0, w, h, maskPaint);
+        // CLEAR 只在离屏位图的软件画布上有效，正是我们要的效果
+        c.drawRoundRect(frame, dp(18), dp(18), clearPaint);
+        drawCorners(c);
     }
 
     @Override
@@ -76,6 +106,10 @@ public class ScanOverlay extends View {
             animator.cancel();
             animator = null;
         }
+        if (staticLayer != null && !staticLayer.isRecycled()) {
+            staticLayer.recycle();
+        }
+        staticLayer = null;
         super.onDetachedFromWindow();
     }
 
@@ -85,16 +119,9 @@ public class ScanOverlay extends View {
         int h = getHeight();
         if (w == 0 || h == 0) return;
 
-        float size = Math.min(w, h) * 0.68f;
-        float left = (w - size) / 2f;
-        float top = (h - size) / 2f;
-        frame.set(left, top, left + size, top + size);
+        if (staticLayer == null) buildStaticLayer(w, h);
+        if (staticLayer != null) canvas.drawBitmap(staticLayer, 0, 0, null);
 
-        // 蒙层 + 挖洞
-        canvas.drawRect(0, 0, w, h, maskPaint);
-        canvas.drawRoundRect(frame, dp(18), dp(18), clearPaint);
-
-        drawCorners(canvas);
         drawScanLine(canvas);
     }
 

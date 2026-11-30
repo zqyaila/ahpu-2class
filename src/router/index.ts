@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
 import { isLoggedIn } from '@/store/account'
+import { savedScroll } from '@/store/homeState'
 
 const routes: RouteRecordRaw[] = [
   { path: '/', redirect: '/home' },
@@ -10,6 +11,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/mine', component: () => import('@/views/Mine.vue'), meta: { tab: 'mine' } },
   { path: '/detail/:acid', component: () => import('@/views/Detail.vue'), meta: { tab: false } },
   { path: '/settings', component: () => import('@/views/Settings.vue'), meta: { tab: false } },
+  { path: '/keepalive', component: () => import('@/views/KeepAlive.vue'), meta: { tab: false } },
   { path: '/accounts', component: () => import('@/views/Accounts.vue'), meta: { tab: false } },
   { path: '/orgs', component: () => import('@/views/Orgs.vue'), meta: { tab: false } },
   { path: '/org/:zzbh', component: () => import('@/views/OrgDetail.vue'), meta: { tab: false } },
@@ -20,7 +22,11 @@ const routes: RouteRecordRaw[] = [
 const router = createRouter({
   history: createWebHashHistory(),
   routes,
-  scrollBehavior() {
+  scrollBehavior(to) {
+    // 回到首页时恢复到离开时的位置：从活动详情返回不该被弹回列表顶部
+    if (to.path === '/home' && savedScroll.value > 0) {
+      return { top: savedScroll.value, behavior: 'auto' }
+    }
     return { top: 0 }
   }
 })
