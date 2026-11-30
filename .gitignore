@@ -39,3 +39,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# 发布产物（仅保留 Release 附件，不入库）
+release/*.zip
