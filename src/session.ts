@@ -15,6 +15,8 @@ import { Capacitor, registerPlugin } from '@capacitor/core'
 import { currentAccount, upsertAccount } from '@/store/account'
 
 const CasLogin = registerPlugin<any>('CasLogin')
+/** 静默重登拿到新 cookie 后，要把原生闹钟任务里的旧凭据一起换掉 */
+const AutoEnrol = registerPlugin<any>('AutoEnrol')
 
 const NATIVE = Capacitor.isNativePlatform()
 /** 认证中心也没会话时，这么久内不再尝试 */
@@ -57,6 +59,13 @@ export async function silentRelogin(): Promise<boolean> {
         return false
       }
       upsertAccount({ uid, cookie })
+      // 后台闹钟任务里存的是排闹钟那一刻的 cookie，不同步的话
+      // 「前台刚自动续上了登录，到点后台报名照样用旧会话失败」
+      try {
+        await AutoEnrol.updateCookie({ uid, cookie })
+      } catch {
+        /* 同步失败不影响本次请求重放 */
+      }
       lastSuccessAt = Date.now()
       return true
     } catch {

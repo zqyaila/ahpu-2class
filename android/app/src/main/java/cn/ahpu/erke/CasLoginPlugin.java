@@ -22,7 +22,10 @@ public class CasLoginPlugin extends Plugin {
     @PluginMethod
     public void login(PluginCall call) {
         if (pending != null) {
-            pending.reject("已有登录窗口在进行中");
+            // 已有窗口在进行中：只拒绝这一次，不能把 pending 覆盖掉，
+            // 否则原来那个 Promise 永远等不到结果
+            call.reject("已有登录窗口在进行中");
+            return;
         }
         pending = call;
         Intent i = new Intent(getContext(), CasLoginActivity.class);

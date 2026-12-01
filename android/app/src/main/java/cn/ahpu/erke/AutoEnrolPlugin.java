@@ -107,6 +107,42 @@ public class AutoEnrolPlugin extends Plugin {
         call.resolve();
     }
 
+    /**
+     * 静默重登之后换掉所有待办任务里的凭据。
+     *
+     * 排闹钟时把 cookie 一起存进了 prefs，服务端会话换了之后旧凭据就废了。
+     * 不同步的话会出现「前台刚自动续上登录、到点后台报名却用旧会话失败」。
+     */
+    @PluginMethod
+    public void updateCookie(PluginCall call) {
+        String uid = call.getString("uid");
+        String cookie = call.getString("cookie");
+        if (uid == null || uid.isEmpty() || cookie == null || cookie.isEmpty()) {
+            call.reject("缺少参数");
+            return;
+        }
+        SharedPreferences sp = prefs(getContext());
+        SharedPreferences.Editor ed = sp.edit();
+        int n = 0;
+        // getAll 返回的是快照，边遍历边写不会并发修改
+        for (Map.Entry<String, ?> e : sp.getAll().entrySet()) {
+            if (!e.getKey().startsWith(JOB_PREFIX)) continue;
+            try {
+                JSONObject job = new JSONObject(String.valueOf(e.getValue()));
+                job.put("cookie", cookie);
+                job.put("uid", uid);
+                ed.putString(e.getKey(), job.toString());
+                n++;
+            } catch (Exception ignored) {
+                // 单条坏了跳过
+            }
+        }
+        ed.apply();
+        JSObject ret = new JSObject();
+        ret.put("updated", n);
+        call.resolve(ret);
+    }
+
     /** 取走后台执行结果并清空。前端启动/回前台时拉一次 */
     @PluginMethod
     public void results(PluginCall call) {

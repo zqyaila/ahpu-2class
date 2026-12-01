@@ -36,7 +36,13 @@ function qs(obj?: Record<string, any> | null): string {
 function looksLikeHtml(s: unknown): boolean {
   if (typeof s !== 'string') return false
   const t = s.trim().slice(0, 400).toLowerCase()
-  return t.startsWith('<!doctype') || t.startsWith('<html') || t.includes('login_ahpu') || t.includes('用户登录')
+  return (
+    t.startsWith('<!doctype') ||
+    t.startsWith('<html') ||
+    t.startsWith('<script') ||
+    t.includes('login_ahpu') ||
+    t.includes('用户登录')
+  )
 }
 
 /** 返回的是本站 SPA 外壳（说明 /api 被静态托管兜底了，代理没生效） */
@@ -44,14 +50,27 @@ function isSpaShell(s: string): boolean {
   return s.length < 4000 && s.includes('id="app"') && s.includes('<script')
 }
 
+/**
+ * 会话失效的文案。
+ *
+ * 学校各接口自己写提示，没有统一错误码：实测常见的是「操作受限，请联系管理员」，
+ * 也有只写「请联系管理员」「登录超时」的。文案认窄了就会出现
+ * "明明掉登录了，界面却只弹一句请联系管理员、也不自动重登"——所以宁可认宽：
+ * 误判的代价只是一次静默重登（拿不到新会话就退化成普通错误，不掩盖真实问题）。
+ */
+const SESSION_MSG =
+  /操作受限|联系管理员|重新登录|账号异常|登录已过期|未登录|请登录|会话(?:已|未)?(?:失效|过期|超时)|登录超时|重新登陆|invalid\s*session|unauthorized/i
+
 function normalize(data: any, status: number): any {
   if (typeof data === 'string') {
-    if (isSpaShell(data)) {
+    // 网页版：/api 被静态托管兜底时会回本站外壳，这跟登录无关，要单独说清楚
+    if (!NATIVE && isSpaShell(data)) {
       throw new Error(
         '接口未被代理：当前页面是纯静态托管，访问不到学校内网接口。请用 start.bat 启动本地服务器后再打开。'
       )
     }
-    if (looksLikeHtml(data)) throw new SessionExpiredError()
+    // 原生端拿到 HTML 基本只有一种原因：请求被重定向到了登录页 / SPA 外壳，即会话没了
+    if (looksLikeHtml(data) || isSpaShell(data)) throw new SessionExpiredError()
     try {
       return JSON.parse(data)
     } catch {
@@ -60,10 +79,9 @@ function normalize(data: any, status: number): any {
   }
   if (data == null) throw new Error(`空响应 (HTTP ${status})`)
 
-  // 服务端把"会话失效"藏在 200 + msg 里，不统一识别会导致页面卡在无数据的假象
   if (typeof data === 'object') {
     const msg = String((data as any).msg || '')
-    if ((data as any).code === 401 || /操作受限|重新登录|账号异常|登录已过期|未登录|请登录/.test(msg)) {
+    if ((data as any).code === 401 || (msg && SESSION_MSG.test(msg))) {
       throw new SessionExpiredError(msg || '登录状态已失效')
     }
   }
