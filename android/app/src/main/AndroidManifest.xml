@@ -34,6 +34,15 @@
             android:theme="@style/AppTheme.NoActionBar"
             android:exported="false" />
 
+        <!-- 静默重新登录：全透明，用户看不见，只在 CASTGC 还有效时成功 -->
+        <activity
+            android:name=".SilentLoginActivity"
+            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|uiMode"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:exported="false" />
+
         <!-- 扫码：自定义界面（蓝色扫描线 + 相册入口），强制竖屏 -->
         <activity
             android:name=".QrScanActivity"

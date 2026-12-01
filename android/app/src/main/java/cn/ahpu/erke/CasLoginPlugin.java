@@ -31,6 +31,24 @@ public class CasLoginPlugin extends Plugin {
     }
 
     /**
+     * 静默重新登录：地址栏都不出现，靠认证中心的 CASTGC 直接换一张新会话票。
+     *
+     * 只在业务会话失效（JSESSIONID 过期）时用。认证中心若也没了会话，
+     * SilentLoginActivity 会 9 秒内自己退出并 reject，由 JS 决定要不要引导用户手动登录。
+     */
+    @PluginMethod
+    public void silent(PluginCall call) {
+        if (pending != null) {
+            call.reject("已有登录窗口在进行中");
+            return;
+        }
+        pending = call;
+        Intent i = new Intent(getContext(), SilentLoginActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        getContext().startActivity(i);
+    }
+
+    /**
      * 清掉 WebView 里的登录会话。
      *
      * CAS 是单点登录：只要认证中心（ids.ahpu.edu.cn）的 CASTGC 还在，

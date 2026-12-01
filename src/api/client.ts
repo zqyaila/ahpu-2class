@@ -1,4 +1,6 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
+import { silentRelogin } from '@/session'
+import { currentCookie } from '@/store/account'
 
 export const HOST = 'http://2ndc.ahpu.edu.cn'
 /** 运行在原生壳里：走原生 HTTP 绕开 CORS；网页版：走同源 /api 反代 */
@@ -19,6 +21,8 @@ export interface ReqOptions {
   params?: Record<string, string | number | undefined | null>
   form?: Record<string, string | number | undefined | null>
   cookie?: string | null
+  /** 内部标记：这个请求已经因为会话失效重放过一次，不要再循环 */
+  retried?: boolean
 }
 
 function qs(obj?: Record<string, any> | null): string {
@@ -71,8 +75,23 @@ function normalize(data: any, status: number): any {
  * 统一请求入口。
  * - 原生：CapacitorHttp + 手动 Cookie 头（业务站点无 CORS 头，普通 fetch 会被拦）
  * - 网页：fetch('/api' + path)，Cookie 由浏览器与反代负责
+ *
+ * 会话失效时先试一次静默重新登录（CASTGC 还在的话用户完全无感），
+ * 成功了用新的 cookie 重放这次请求；不行才把 SessionExpiredError 抛给页面。
  */
 export async function req<T = any>(path: string, o: ReqOptions = {}): Promise<T> {
+  try {
+    return await send<T>(path, o)
+  } catch (e) {
+    if (!(e instanceof SessionExpiredError) || !NATIVE || o.retried) throw e
+    const ok = await silentRelogin()
+    if (!ok) throw e
+    // 调用方传的是旧 cookie 快照，重登后必须换成 store 里的最新值
+    return await send<T>(path, { ...o, cookie: currentCookie.value, retried: true })
+  }
+}
+
+async function send<T = any>(path: string, o: ReqOptions): Promise<T> {
   const method = o.method ?? 'GET'
   const query = qs(o.params)
   const full = query ? `${path}?${query}` : path
