@@ -21,7 +21,19 @@ export interface KeepAliveStatus {
   exact: boolean
   guard: boolean
   guardRunning: boolean
+  /** 被划掉后台 / 被系统清掉之后要不要自己回来 */
+  revive: boolean
   oem: string
+}
+
+/** 最近一次异常退出。crash 有 Java 栈，kill 只有时间（被系统或内存回收清掉，抓不到栈） */
+export interface CrashInfo {
+  at: number
+  time: string
+  kind: 'crash' | 'kill'
+  msg: string
+  stack: string
+  device: string
 }
 
 /** 需要补齐的项，key 与 fixItem 对应 */
@@ -57,10 +69,48 @@ export async function keepAliveStatus(): Promise<KeepAliveStatus | null> {
       exact: !!s.exact,
       guard: !!s.guard,
       guardRunning: !!s.guardRunning,
+      revive: s.revive !== false,
       oem: String(s.oem || '')
     }
   } catch {
     return null
+  }
+}
+
+export async function lastCrash(): Promise<CrashInfo | null> {
+  if (!KEEPALIVE_NATIVE) return null
+  try {
+    const r = await KeepAlive.crashInfo()
+    if (!r || !r.has) return null
+    return {
+      at: Number(r.at || 0),
+      time: String(r.time || ''),
+      kind: r.kind === 'kill' ? 'kill' : 'crash',
+      msg: String(r.msg || ''),
+      stack: String(r.stack || ''),
+      device: String(r.device || '')
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function clearCrash(): Promise<void> {
+  if (!KEEPALIVE_NATIVE) return
+  try {
+    await KeepAlive.clearCrash()
+  } catch {
+    /* 清不掉不影响使用 */
+  }
+}
+
+export async function setRevive(on: boolean): Promise<boolean> {
+  if (!KEEPALIVE_NATIVE) return false
+  try {
+    const r = await KeepAlive.setRevive({ on })
+    return r?.revive !== false
+  } catch {
+    return !on
   }
 }
 

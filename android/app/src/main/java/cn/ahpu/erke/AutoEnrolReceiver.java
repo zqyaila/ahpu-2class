@@ -42,9 +42,10 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
     public void onReceive(Context context, Intent intent) {
         String action = intent == null ? null : intent.getAction();
 
-        // 重启后闹钟全丢，需要按存储里的任务重新排一遍
-        if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
-            rescheduleAll(context);
+        // 重启 / 覆盖安装后闹钟全丢：重排闹钟，顺便把守护服务和心跳也拉起来
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action)
+            || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+            ReviveReceiver.onBoot(context.getApplicationContext());
             return;
         }
         if (action == null) return;
@@ -266,22 +267,8 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
         }
     }
 
-    /** 开机后把所有还没到点的任务重新排上 */
-    private void rescheduleAll(Context ctx) {
-        // 开机后前台服务也没了，用户开过守护就顺手拉起来
-        try {
-            if (KeepAliveService.prefs(ctx).getBoolean(KeepAliveService.KEY_ON, false)) {
-                Intent svc = new Intent(ctx, KeepAliveService.class);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    ctx.startForegroundService(svc);
-                } else {
-                    ctx.startService(svc);
-                }
-            }
-        } catch (Exception ignored) {
-            // 部分 ROM 不允许开机自启前台服务，闹钟那条路仍然有效
-        }
-
+    /** 把所有还没到点的任务重新排上。开机、覆盖安装、心跳自检都走这里 */
+    static void rescheduleAll(Context ctx) {
         SharedPreferences sp = AutoEnrolPlugin.prefs(ctx);
         long now = System.currentTimeMillis();
         for (Map.Entry<String, ?> e : sp.getAll().entrySet()) {

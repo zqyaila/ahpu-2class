@@ -44,4 +44,16 @@ router.beforeEach((to) => {
   return true
 })
 
+/** 崩溃自动恢复时用：记住崩溃前停在哪个页面 */
+export const LAST_ROUTE_KEY = 'erke.lastRoute'
+
+router.afterEach((to) => {
+  // 登录页和首页不必记：恢复时回到这两处没有意义
+  if (to.meta.public || to.path === '/home') {
+    localStorage.removeItem(LAST_ROUTE_KEY)
+    return
+  }
+  localStorage.setItem(LAST_ROUTE_KEY, to.fullPath)
+})
+
 export default router

@@ -16,6 +16,8 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONObject;
+
 /**
  * 保活设置。
  *
@@ -58,6 +60,7 @@ public class KeepAlivePlugin extends Plugin {
         // guard 是"用户开过"，guardRunning 是"现在真的在跑"
         ret.put("guard", KeepAliveService.prefs(ctx).getBoolean(KeepAliveService.KEY_ON, false));
         ret.put("guardRunning", KeepAliveService.isRunning());
+        ret.put("revive", KeepAliveService.prefs(ctx).getBoolean(KeepAliveService.KEY_REVIVE, true));
         ret.put("oem", (Build.MANUFACTURER == null ? "" : Build.MANUFACTURER).toLowerCase());
         call.resolve(ret);
     }
@@ -160,15 +163,59 @@ public class KeepAlivePlugin extends Plugin {
     @PluginMethod
     public void stopGuard(PluginCall call) {
         Context ctx = getContext();
+        // 先落开关再停服务：onDestroy 里会读这个标记，顺序反了会把服务又拉回来
+        KeepAliveService.prefs(ctx).edit().putBoolean(KeepAliveService.KEY_ON, false).apply();
         try {
             ctx.stopService(new Intent(ctx, KeepAliveService.class));
         } catch (Exception ignored) {
             // 没在跑也无所谓
         }
-        KeepAliveService.prefs(ctx).edit().putBoolean(KeepAliveService.KEY_ON, false).apply();
         JSObject ret = new JSObject();
         ret.put("guard", false);
         call.resolve(ret);
+    }
+
+    /** 被划掉后台 / 被系统清掉之后，要不要自己回来 */
+    @PluginMethod
+    public void setRevive(PluginCall call) {
+        Boolean on = call.getBoolean("on", true);
+        boolean v = on == null || on;
+        KeepAliveService.prefs(getContext()).edit()
+            .putBoolean(KeepAliveService.KEY_REVIVE, v).apply();
+        JSObject ret = new JSObject();
+        ret.put("revive", v);
+        call.resolve(ret);
+    }
+
+    /** 最近一次异常退出的记录（Java 崩溃有栈，被系统清掉只有时间） */
+    @PluginMethod
+    public void crashInfo(PluginCall call) {
+        JSObject ret = new JSObject();
+        String raw = CrashGuard.lastOf(getContext());
+        if (raw == null) {
+            ret.put("has", false);
+            call.resolve(ret);
+            return;
+        }
+        try {
+            JSONObject o = new JSONObject(raw);
+            ret.put("has", true);
+            ret.put("at", o.optLong("at", 0));
+            ret.put("time", o.optString("time", ""));
+            ret.put("kind", o.optString("kind", "crash"));
+            ret.put("msg", o.optString("msg", ""));
+            ret.put("stack", o.optString("stack", ""));
+            ret.put("device", o.optString("device", ""));
+        } catch (Exception e) {
+            ret.put("has", false);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void clearCrash(PluginCall call) {
+        CrashGuard.clear(getContext());
+        call.resolve();
     }
 
     /* ---------------- 状态判定 ---------------- */

@@ -10,8 +10,8 @@ const UA =
   'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
 export class SessionExpiredError extends Error {
-  constructor() {
-    super('登录已失效，请重新登录')
+  constructor(msg?: string) {
+    super(msg || '登录已失效，请重新登录')
     this.name = 'SessionExpiredError'
   }
 }

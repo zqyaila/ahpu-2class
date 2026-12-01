@@ -28,6 +28,8 @@ public class KeepAliveService extends Service {
     /** 与插件共用同一份偏好文件，避免"开关状态"两处各存一份 */
     public static final String PREFS = "erke_keep_alive";
     public static final String KEY_ON = "guard_on";
+    /** 被划掉 / 被清掉之后要不要自己回来（默认开） */
+    public static final String KEY_REVIVE = "revive_on";
 
     private static volatile boolean running = false;
 
@@ -56,17 +58,47 @@ public class KeepAliveService extends Service {
             startForeground(NID, build(this));
             running = true;
             prefs(this).edit().putBoolean(KEY_ON, true).apply();
+            // 心跳只管一件事：隔一段时间看看自己还在不在、闹钟还在不在，丢了就补回来
+            ReviveReceiver.scheduleHeartbeat(this);
         } catch (Exception e) {
             // 系统限制后台启动前台服务时可能抛异常，别让它把进程带崩
             running = false;
         }
-        // 被清理后尽量自己回来
+        // 被系统回收后尽量自己回来（START_STICKY 会带一个 null intent 重新走 onStartCommand）
         return START_STICKY;
+    }
+
+    /**
+     * 用户从最近任务里划掉了 App。
+     *
+     * 这是"一不小心删了后台"的入口：此时进程可能还活着，也可能立刻被回收。
+     * 排一个 1 秒后的闹钟兜住两种情况——进程活着就原地重启服务，
+     * 进程死了就由广播把服务拉起来（能拉界面的前提是有悬浮窗权限）。
+     */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        try {
+            if (prefs(this).getBoolean(KEY_REVIVE, true)) {
+                ReviveReceiver.schedule(this, 900);
+            }
+        } catch (Throwable ignored) {
+            // 排不上就只是不自动回来
+        }
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public void onDestroy() {
         running = false;
+        try {
+            // 服务被停掉但用户并没有关守护（比如被 ROM 清后台）：再排一次复活
+            SharedPreferences p = prefs(this);
+            if (p.getBoolean(KEY_ON, false) && p.getBoolean(KEY_REVIVE, true)) {
+                ReviveReceiver.schedule(this, 1500);
+            }
+        } catch (Throwable ignored) {
+            // 忽略
+        }
         super.onDestroy();
     }
 
