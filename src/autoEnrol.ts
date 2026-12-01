@@ -2,12 +2,11 @@
  * 自动报名。
  *
  * 两条路并行，谁先到点谁执行，靠 store 里的 result 去重：
- *   1. App 前台：定时器每 10 秒扫一次，到点直接调 enrol（最可靠，cookie 现成）
+ *   1. App 前台：自适应定时器轮询，越接近开抢越密（详见 nextDelay）
  *   2. App 后台/未打开：原生 AlarmManager 精确闹钟唤醒 Receiver，由原生发同一个请求
  *
- * 为什么要两层：国产 ROM 的省电策略会杀掉闹钟（交接书坑 #16），
- * 而用户最可能的状态恰恰是「开抢那一刻没在看手机」。两层叠加能覆盖大多数情况，
- * 但都不能保证 100%——所以失败也要有明确反馈，不能静默。
+ * 开抢前 3 分钟还会排一个"续期"闹钟：先摸一次接口把服务端会话续上，
+ * 顺便探明 cookie 是否已经过期——过期就立刻通知用户手动登录，比等到开抢时静默失败强。
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { enrol } from '@/api'
@@ -25,10 +24,21 @@ export const NATIVE = Capacitor.isNativePlatform()
 /** 开抢后多久内还值得尝试（分钟）。超过这个窗口说明早开始了，没必要再抢 */
 const WINDOW_MS = 5 * 60 * 1000
 /** 网络类失败最多试几次 */
-const MAX_ATTEMPTS = 3
+const MAX_ATTEMPTS = 5
 
-let timer: ReturnType<typeof setInterval> | null = null
-let ticking = false
+/** 平时多久扫一次 */
+const IDLE_MS = 10_000
+/** 距开抢不到 60 秒时改成每秒一次 */
+const NEAR_MS = 1_000
+const NEAR_WINDOW_MS = 60_000
+/** 已经进入开抢窗口、还没报上时用 300ms 抢 */
+const FAST_MS = 300
+
+/** 开抢前多久做会话续期（也是给用户留的救场时间） */
+const PREFLIGHT_LEAD_MS = 3 * 60 * 1000
+
+let timer: ReturnType<typeof setTimeout> | null = null
+let running = false
 /** 正在进行中的活动，防止并发重复提交 */
 const inFlight = new Set<string>()
 
@@ -40,7 +50,7 @@ function shouldTry(f: any, start: number, now: number): boolean {
   if (!f.autoEnrol) return false
   if (now < start || now > start + WINDOW_MS) return false
   const r = f.result
-  if (!r) return true
+  if (!r || r.kind === 'warm') return true
   if (r.at < start) return true // 上次结果是更早一轮的，这次仍要试
   if (r.ok) return false
   if ((r.attempts ?? 1) >= MAX_ATTEMPTS) return false
@@ -49,21 +59,46 @@ function shouldTry(f: any, start: number, now: number): boolean {
   return true
 }
 
+/**
+ * 距下一次"需要动手"还有多久。
+ * 只盯最近的一个动作，所以不会因为收藏了一堆远期活动而空转。
+ */
+function nextDelay(now: number): number {
+  let delay = IDLE_MS
+  for (const f of allFavorites()) {
+    if (!f.autoEnrol) continue
+    const start = enrolStartOf(f)
+    if (start === null) continue
+    if (now >= start && now <= start + WINDOW_MS) {
+      // 窗口内还有没报上的，直接进快车道
+      if (shouldTry(f, start, now)) return FAST_MS
+      continue
+    }
+    if (start > now && start - now <= NEAR_WINDOW_MS) {
+      delay = Math.min(delay, NEAR_MS)
+    }
+  }
+  return delay
+}
+
 async function tryEnrol(acid: string) {
   if (inFlight.has(acid)) return
   inFlight.add(acid)
   const f = allFavorites().find((x) => x.acid === acid)
-  const attempts = (f?.result && f.result.at >= (enrolStartOf(f!) || 0) ? f.result.attempts ?? 0 : 0) + 1
+  const prev = f?.result
+  const sameRound = prev && prev.kind !== 'warm' && prev.at >= (enrolStartOf(f!) || 0)
+  const attempts = (sameRound ? prev!.attempts ?? 0 : 0) + 1
   try {
     const r = await enrol(acid)
-    setResult(acid, { at: Date.now(), ok: r.ok, msg: r.status, attempts })
+    setResult(acid, { at: Date.now(), ok: r.ok, msg: r.status, attempts, kind: 'enrol' })
     await cancelNativeSchedule(acid)
   } catch (e: any) {
     setResult(acid, {
       at: Date.now(),
       ok: false,
       msg: e?.message || '自动报名失败',
-      attempts
+      attempts,
+      kind: 'enrol'
     })
   } finally {
     inFlight.delete(acid)
@@ -71,32 +106,40 @@ async function tryEnrol(acid: string) {
 }
 
 async function tick() {
-  if (ticking) return
-  ticking = true
-  try {
-    const now = Date.now()
-    for (const f of allFavorites()) {
-      const start = enrolStartOf(f)
-      if (start === null) continue
-      if (!shouldTry(f, start, now)) continue
-      await tryEnrol(f.acid)
+  const now = Date.now()
+  const due = allFavorites().filter((f) => {
+    const s = enrolStartOf(f)
+    return s !== null && shouldTry(f, s, now)
+  })
+  // 多个活动同时开抢时并发提交，不要串行排队
+  await Promise.all(due.map((f) => tryEnrol(f.acid)))
+}
+
+function scheduleNext() {
+  if (!running) return
+  if (timer) clearTimeout(timer)
+  timer = setTimeout(async () => {
+    try {
+      await tick()
+    } catch {
+      /* 单次异常不能停掉轮询 */
+    } finally {
+      scheduleNext()
     }
-  } finally {
-    ticking = false
-  }
+  }, nextDelay(Date.now()))
 }
 
 /** App 内启动轮询。重复调用无副作用 */
 export function startAutoEnrolWatcher() {
-  if (timer !== null) return
-  timer = setInterval(tick, 10_000)
-  // 冷启动时立刻扫一次：可能刚好在开抢窗口内
-  tick()
+  if (running) return
+  running = true
+  tick().finally(scheduleNext)
 }
 
 export function stopAutoEnrolWatcher() {
-  if (timer !== null) {
-    clearInterval(timer)
+  running = false
+  if (timer) {
+    clearTimeout(timer)
     timer = null
   }
 }
@@ -107,7 +150,7 @@ export function stopAutoEnrolWatcher() {
 export async function scheduleNative(f: any) {
   if (!NATIVE) return
   const start = enrolStartOf(f)
-  if (!f.autoEnrol || start === null || start <= Date.now()) {
+  if (!f.autoEnrol || start === null || start + WINDOW_MS <= Date.now()) {
     await cancelNativeSchedule(f.acid)
     return
   }
@@ -115,11 +158,15 @@ export async function scheduleNative(f: any) {
   const cookie = currentCookie.value
   if (!uid || !cookie) return
 
+  // 离得还远才排续期；马上要开抢就没必要了（cookie 肯定还活着）
+  const now = Date.now()
+  const warmAt = start - PREFLIGHT_LEAD_MS > now + 5000 ? start - PREFLIGHT_LEAD_MS : 0
+
   try {
-    // 闹钟在开抢后 1 秒触发，给服务器一点容差
     await AutoEnrol.schedule({
       acid: f.acid,
-      at: start + 1000,
+      at: start,
+      warmAt,
       uid,
       cookie,
       name: f.name || ''
@@ -141,6 +188,7 @@ export async function cancelNativeSchedule(acid: string) {
 /**
  * 把后台执行结果合并回 store，并清掉已经处理过的闹钟记录。
  * App 启动、回到前台时都要调一次——否则后台报成功了，界面还显示"等待报名"。
+ * 续期闹钟的结果只用来通知用户，不进 store（不干扰报名状态的判断）。
  */
 export async function syncBackgroundResults() {
   if (!NATIVE) return
@@ -153,6 +201,7 @@ export async function syncBackgroundResults() {
   }
   for (const it of items) {
     if (!it?.acid) continue
+    if (it.kind === 'warm') continue
     const f = allFavorites().find((x) => x.acid === it.acid)
     if (!f) continue
     // 同一时间点不要被后端的旧结果覆盖掉新结果
@@ -162,7 +211,8 @@ export async function syncBackgroundResults() {
       ok: !!it.ok,
       msg: it.msg || (it.ok ? '自动报名成功' : '自动报名失败'),
       background: true,
-      attempts: 1
+      attempts: it.attempts || 1,
+      kind: 'enrol'
     })
   }
   // 拉取过的结果原生侧会清空，这里不需要额外确认

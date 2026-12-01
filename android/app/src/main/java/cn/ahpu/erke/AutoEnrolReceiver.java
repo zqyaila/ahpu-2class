@@ -47,27 +47,40 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
             rescheduleAll(context);
             return;
         }
-        if (action == null || !AutoEnrolPlugin.ACTION_RUN.equals(action)) return;
+        if (action == null) return;
 
-        String acid = intent.getStringExtra("acid");
+        final String acid = intent.getStringExtra("acid");
         if (acid == null || acid.isEmpty()) return;
+        final int slot = intent.getIntExtra("slot", AutoEnrolPlugin.SLOT_FIRST);
+        final boolean warm = AutoEnrolPlugin.ACTION_WARM.equals(action);
+        if (!warm && !AutoEnrolPlugin.ACTION_RUN.equals(action)) return;
 
         // 网络请求不能在 onReceive 里同步做，否则超过 10 秒会被系统判超时
         final PendingResult pending = goAsync();
         final Context app = context.getApplicationContext();
-        final String target = acid;
         new Thread(() -> {
             try {
-                run(app, target);
+                if (warm) {
+                    runWarm(app, acid);
+                } else {
+                    run(app, acid, slot);
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "auto enrol crashed", t);
             } finally {
                 pending.finish();
             }
-        }, "auto-enrol").start();
+        }, warm ? "auto-enrol-warm" : "auto-enrol").start();
     }
 
-    private void run(Context ctx, String acid) {
+    /* ---------------- 开抢前：会话续期探测 ---------------- */
+
+    /**
+     * 开抢前 3 分钟摸一次接口。
+     * 一是把服务端会话续上（学校 session 空闲超时会作废，这是后台自动报名最常见的失败原因）；
+     * 二是提前探明 cookie 是否已经失效——失效就立刻通知，用户还有时间手动救场。
+     */
+    private void runWarm(Context ctx, String acid) {
         SharedPreferences sp = AutoEnrolPlugin.prefs(ctx);
         String raw = sp.getString(AutoEnrolPlugin.JOB_PREFIX + acid, null);
         if (raw == null) return; // 已被取消
@@ -81,10 +94,77 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
             cookie = job.optString("cookie");
             name = job.optString("name");
         } catch (Exception e) {
+            return;
+        }
+        if (uid.isEmpty() || cookie.isEmpty()) return;
+
+        String body;
+        try {
+            body = post(HOST + "/userService/getMem", "userId=" + enc(uid), cookie);
+        } catch (Exception e) {
+            return; // 网络问题不打扰用户，真正的考验在开抢那一刻
+        }
+        if (body == null) return;
+
+        String t = body.trim();
+        boolean expired = t.startsWith("<");
+        if (!expired) {
+            try {
+                JSONObject o = new JSONObject(t);
+                // code 非 200 多半也是会话问题；但接口改版也会走到这里，只提示不吓人
+                expired = o.optInt("code", 200) == 401;
+            } catch (Exception ignored) {
+                // 解析不了就当作正常，别误报
+            }
+        }
+        if (!expired) return;
+
+        notifyRaw(
+            ctx,
+            acid,
+            "登录已过期，自动报名将失败",
+            (name == null || name.isEmpty() ? acid : name) + "：请打开 App 重新登录一次，还来得及手动报名"
+        );
+    }
+
+    /* ---------------- 开抢那一刻：提交报名 ---------------- */
+
+    private void run(Context ctx, String acid, int slot) {
+        SharedPreferences sp = AutoEnrolPlugin.prefs(ctx);
+        String raw = sp.getString(AutoEnrolPlugin.JOB_PREFIX + acid, null);
+        if (raw == null) return; // 已被取消
+
+        String uid;
+        String cookie;
+        String name;
+        int attempts;
+        try {
+            JSONObject job = new JSONObject(raw);
+            uid = job.optString("uid");
+            cookie = job.optString("cookie");
+            name = job.optString("name");
+            attempts = job.optInt("attempts", 0);
+        } catch (Exception e) {
             sp.edit().remove(AutoEnrolPlugin.JOB_PREFIX + acid).apply();
             return;
         }
 
+        // 前一个闹钟已经报成功（或前台轮询已经报上），后续补发点直接收工
+        String prev = sp.getString(AutoEnrolPlugin.RESULT_PREFIX + acid, null);
+        if (prev != null) {
+            try {
+                JSONObject p = new JSONObject(prev);
+                boolean recent = p.optLong("at", 0) > System.currentTimeMillis() - 30 * 60 * 1000L;
+                if (p.optBoolean("ok", false) && recent) {
+                    sp.edit().remove(AutoEnrolPlugin.JOB_PREFIX + acid).apply();
+                    return;
+                }
+            } catch (Exception ignored) {
+                // 脏数据当作没结果
+            }
+        }
+
+        attempts += 1;
         boolean ok = false;
         String msg;
 
@@ -115,25 +195,43 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
             msg = "自动报名失败：" + (e.getMessage() == null ? "未知错误" : e.getMessage());
         }
 
+        // 还有补发点就只记次数、不写结果——避免用户先看到一次"失败"又被成功覆盖
+        boolean finalSlot = slot >= AutoEnrolPlugin.SLOT_RETRY;
+        boolean publish = ok || finalSlot || "登录已过期，需手动报名".equals(msg);
+
         try {
-            JSONObject res = new JSONObject();
-            res.put("acid", acid);
-            res.put("at", System.currentTimeMillis());
-            res.put("ok", ok);
-            res.put("msg", msg);
-            // 任务是一次性的：结果留下供前端读取，任务本体删掉，免得开机后重复执行
-            sp.edit()
-                .putString(AutoEnrolPlugin.RESULT_PREFIX + acid, res.toString())
-                .remove(AutoEnrolPlugin.JOB_PREFIX + acid)
-                .apply();
+            SharedPreferences.Editor ed = sp.edit();
+            JSONObject job = new JSONObject(raw);
+            job.put("attempts", attempts);
+            if (publish) {
+                JSONObject res = new JSONObject();
+                res.put("acid", acid);
+                res.put("at", System.currentTimeMillis());
+                res.put("ok", ok);
+                res.put("msg", msg);
+                res.put("attempts", attempts);
+                res.put("kind", "enrol");
+                ed.putString(AutoEnrolPlugin.RESULT_PREFIX + acid, res.toString());
+            }
+            if (ok || finalSlot) {
+                // 任务结束：成功的没必要再补发，最后一个点也打完了
+                ed.remove(AutoEnrolPlugin.JOB_PREFIX + acid);
+            } else {
+                ed.putString(AutoEnrolPlugin.JOB_PREFIX + acid, job.toString());
+            }
+            ed.apply();
         } catch (Exception ignored) {
             // 写不进去也不影响通知
         }
 
-        notifyResult(ctx, acid, name, ok, msg);
+        // 成功一定通知；失败只在最后一个补发点通知，中间那次安静重试
+        if (ok || finalSlot) {
+            notifyRaw(ctx, acid, ok ? "自动报名成功" : "自动报名未完成",
+                (name == null || name.isEmpty() ? acid : name) + "：" + msg);
+        }
     }
 
-    private void notifyResult(Context ctx, String acid, String name, boolean ok, String msg) {
+    private void notifyRaw(Context ctx, String acid, String title, String text) {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
@@ -152,9 +250,6 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
             int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) piFlags |= PendingIntent.FLAG_IMMUTABLE;
             PendingIntent pi = PendingIntent.getActivity(ctx, acid.hashCode(), open, piFlags);
-
-            String title = ok ? "自动报名成功" : "自动报名未完成";
-            String text = (name == null || name.isEmpty() ? acid : name) + "：" + msg;
 
             NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
@@ -195,12 +290,10 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
                 JSONObject job = new JSONObject(String.valueOf(e.getValue()));
                 String acid = job.optString("acid");
                 long at = job.optLong("at", 0);
+                long warmAt = job.optLong("warmAt", 0);
                 if (acid.isEmpty()) continue;
-                if (at <= now) {
-                    // 已经错过时间，留一天再清，避免用户完全不知道发生过什么
-                    continue;
-                }
-                AutoEnrolPlugin.scheduleAlarm(ctx, acid, at);
+                if (at + 60_000 < now) continue; // 已经彻底错过，不再重排
+                AutoEnrolPlugin.reschedule(ctx, acid, at, warmAt);
             } catch (Exception ignored) {
                 // 单条坏了不影响其它任务
             }

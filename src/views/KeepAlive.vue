@@ -80,6 +80,10 @@ async function toggleGuard(e: Event) {
         开抢那一刻人往往没在看手机，能不能自动报名取决于 App 能不能活到那个时刻。
         下面这些开关系统不允许 App 自己打开，需要你点一下。
       </p>
+      <p class="lead">
+        自动报名的节奏：距开抢不到 1 分钟时每秒检查一次，开抢后每 300 毫秒提交一次。
+        App 被关掉时靠系统闹钟，开抢前 3 分钟会先检查登录状态，过期会发通知提前告诉你。
+      </p>
 
       <div v-if="!KEEPALIVE_NATIVE" class="card sec">
         <p class="none">当前是网页版，不涉及后台保活。</p>

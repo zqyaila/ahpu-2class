@@ -27,6 +27,11 @@ import java.util.Map;
  * 而用户往往在开抢那一刻根本没看手机。这里把时刻交给 AlarmManager，
  * 到点由 AutoEnrolReceiver 在后台直接发请求，不依赖 App 是否在前台。
  *
+ * 每个活动排三个闹钟：
+ *   slot 0  开抢 +0.8s  首次提交
+ *   slot 1  开抢 +21s   首次失败时补一次（ROM 延迟、瞬时网络抖动都能兜住）
+ *   slot 2  开抢 -3min  会话续期探测，过期就提前通知用户
+ *
  * 存储用 SharedPreferences 而不是传 Intent extra：
  * 闹钟触发时进程可能是冷的，额外的序列化数据不如落地存储可靠。
  */
@@ -35,13 +40,23 @@ public class AutoEnrolPlugin extends Plugin {
 
     static final String PREFS = "erke_auto_enrol";
     static final String ACTION_RUN = "cn.ahpu.erke.AUTO_ENROL";
+    static final String ACTION_WARM = "cn.ahpu.erke.AUTO_ENROL_WARM";
     static final String JOB_PREFIX = "job_";
     static final String RESULT_PREFIX = "res_";
+
+    static final int SLOT_FIRST = 0;
+    static final int SLOT_RETRY = 1;
+    static final int SLOT_WARM = 2;
+    /** 首次提交的偏移：给服务器一点容差 */
+    static final long OFFSET_FIRST = 800;
+    /** 补发偏移：够用户还没来得及手动操作，也够一次网络重试 */
+    static final long OFFSET_RETRY = 21_000;
 
     @PluginMethod
     public void schedule(PluginCall call) {
         String acid = call.getString("acid");
         Double atD = call.getDouble("at");
+        Double warmD = call.getDouble("warmAt");
         String uid = call.getString("uid");
         String cookie = call.getString("cookie");
         String name = call.getString("name", "");
@@ -52,22 +67,25 @@ public class AutoEnrolPlugin extends Plugin {
         }
 
         long at = atD.longValue();
+        long warmAt = warmD == null ? 0 : warmD.longValue();
         Context ctx = getContext();
 
         try {
             JSONObject job = new JSONObject();
             job.put("acid", acid);
             job.put("at", at);
+            job.put("warmAt", warmAt);
             job.put("uid", uid);
             job.put("cookie", cookie);
             job.put("name", name == null ? "" : name);
+            job.put("attempts", 0);
             prefs(ctx).edit().putString(JOB_PREFIX + acid, job.toString()).apply();
         } catch (Exception e) {
             call.reject("保存失败: " + e.getMessage());
             return;
         }
 
-        scheduleAlarm(ctx, acid, at);
+        scheduleAll(ctx, acid, at, warmAt);
         call.resolve();
     }
 
@@ -81,7 +99,11 @@ public class AutoEnrolPlugin extends Plugin {
         Context ctx = getContext();
         prefs(ctx).edit().remove(JOB_PREFIX + acid).apply();
         AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-        if (am != null) am.cancel(pendingIntent(ctx, acid));
+        if (am != null) {
+            for (int slot = 0; slot <= SLOT_WARM; slot++) {
+                am.cancel(pendingIntent(ctx, acid, slot));
+            }
+        }
         call.resolve();
     }
 
@@ -144,20 +166,32 @@ public class AutoEnrolPlugin extends Plugin {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    static PendingIntent pendingIntent(Context ctx, String acid) {
+    static PendingIntent pendingIntent(Context ctx, String acid, int slot) {
         Intent i = new Intent(ctx, AutoEnrolReceiver.class);
-        i.setAction(ACTION_RUN);
+        i.setAction(slot == SLOT_WARM ? ACTION_WARM : ACTION_RUN);
         i.putExtra("acid", acid);
+        i.putExtra("slot", slot);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
-        // 每个活动独立的 requestCode，否则不同活动的闹钟会互相覆盖
-        return PendingIntent.getBroadcast(ctx, acid.hashCode(), i, flags);
+        // 每个活动、每个时刻独立的 requestCode，否则不同闹钟会互相覆盖
+        return PendingIntent.getBroadcast(ctx, acid.hashCode() * 10 + slot, i, flags);
     }
 
-    static void scheduleAlarm(Context ctx, String acid, long at) {
+    /** 三个闹钟一起排：首次、补发、会话续期 */
+    static void scheduleAll(Context ctx, String acid, long start, long warmAt) {
+        long now = System.currentTimeMillis();
+        alarmAt(ctx, acid, SLOT_FIRST, start + OFFSET_FIRST);
+        alarmAt(ctx, acid, SLOT_RETRY, start + OFFSET_RETRY);
+        if (warmAt > now + 3000) {
+            alarmAt(ctx, acid, SLOT_WARM, warmAt);
+        }
+    }
+
+    static void alarmAt(Context ctx, String acid, int slot, long at) {
         AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
         if (am == null) return;
-        PendingIntent pi = pendingIntent(ctx, acid);
+        if (at <= System.currentTimeMillis() - 60_000) return; // 太旧的时刻不必再排
+        PendingIntent pi = pendingIntent(ctx, acid, slot);
 
         boolean exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms();
         if (exact) {
@@ -166,5 +200,10 @@ public class AutoEnrolPlugin extends Plugin {
             // 没授权精确闹钟就退化成容忍空闲的普通闹钟：可能延迟几分钟，但不会完全不响
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
         }
+    }
+
+    /** 开机后按存储里的任务重新排一遍（三个 slot 一起） */
+    static void reschedule(Context ctx, String acid, long start, long warmAt) {
+        scheduleAll(ctx, acid, start, warmAt);
     }
 }

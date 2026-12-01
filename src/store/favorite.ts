@@ -16,6 +16,8 @@ export interface AutoEnrolResult {
   background?: boolean
   /** 已尝试次数，网络类失败要允许重试几次 */
   attempts?: number
+  /** enrol = 报名结果；warm = 开抢前会话续期的探测结果（不参与报名状态判断） */
+  kind?: 'enrol' | 'warm'
 }
 
 export interface Favorite {
