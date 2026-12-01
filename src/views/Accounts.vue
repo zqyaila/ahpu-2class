@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useRouter } from 'vue-router'
+import { goBack } from '@/nav'
 import { accountState, currentAccount, switchAccount, removeAccount } from '@/store/account'
 
 const router = useRouter()
@@ -35,7 +36,7 @@ function fmt(ts: number) {
 <template>
   <div class="page-plain acc">
     <header class="hd">
-      <button class="back" @click="router.back()">
+      <button class="back" @click="goBack()">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 5-7 7 7 7"/></svg>
       </button>
       <h1>账号管理</h1>

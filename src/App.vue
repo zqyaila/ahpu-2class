@@ -10,6 +10,7 @@ import { startAutoEnrolWatcher, syncBackgroundResults } from '@/autoEnrol'
 import { lastCrash } from '@/keepalive'
 import { isLoggedIn } from '@/store/account'
 import { LAST_ROUTE_KEY } from '@/router'
+import { canGoBack, isTopLevel } from '@/nav'
 import pkg from '../package.json'
 
 const route = useRoute()
@@ -24,6 +25,30 @@ const CRASH_SHOWN_KEY = 'erke.crash.shownAt'
 
 /** 崩溃恢复后的轻提示 */
 const reviveTip = ref('')
+
+/**
+ * 不值得还原的页面：设置类页面本身就是二级页，一打开就停在设置里、
+ * 返回还退不出去，比回到首页更让人困惑。
+ */
+const RESTORE_SKIP = ['/login', '/settings', '/keepalive', '/accounts', '/orgs']
+
+/**
+ * 还原到退出前那一页。
+ *
+ * 这里不能用 replace 一把梭：replace 会把首页从历史里顶掉，目标页就成了栈底，
+ * 左上角返回箭头没反应、物理返回键直接退出 App（v3.13.1 之前的实际表现）。
+ * 顶层页本来就该是栈底，可以 replace；二级页先确保首页在栈底，再 push。
+ */
+async function restoreRoute(target: string) {
+  if (isTopLevel(target)) {
+    await router.replace(target).catch(() => {})
+    return
+  }
+  if (route.path !== '/home') {
+    await router.replace('/home').catch(() => {})
+  }
+  router.push(target).catch(() => {})
+}
 
 /**
  * 上次是不是被崩溃/清理带走的？
@@ -42,12 +67,34 @@ async function checkRevive() {
   localStorage.setItem(CRASH_SHOWN_KEY, String(c.at))
 
   const back = localStorage.getItem(LAST_ROUTE_KEY)
-  if (back && back !== route.fullPath && isLoggedIn.value) {
-    router.replace(back).catch(() => {})
+  const target = back ? back.split('?')[0] : ''
+  if (back && back !== route.fullPath && isLoggedIn.value && !RESTORE_SKIP.includes(target)) {
+    await restoreRoute(back)
   }
 
   reviveTip.value = c.kind === 'crash' ? '上次异常退出，已自动恢复' : '上次被系统清理，已自动恢复'
   window.setTimeout(() => (reviveTip.value = ''), 4200)
+}
+
+/**
+ * 物理返回键兜底。
+ *
+ * 原生默认是「能后退就后退，不能后退就退出 App」。可自动恢复之后历史里可能只剩
+ * 当前这一页（尤其是设置、保活这类二级页），一按返回就直接把 App 关了。
+ * 这里改成：退不了就回首页，只有站在顶层 tab 页时才真的退出。
+ */
+function watchBackButton() {
+  CapApp.addListener('backButton', () => {
+    if (canGoBack()) {
+      router.back()
+      return
+    }
+    if (isTopLevel(route.path)) {
+      CapApp.exitApp()
+      return
+    }
+    router.replace('/home').catch(() => {})
+  })
 }
 
 /**
@@ -69,6 +116,8 @@ onMounted(async () => {
   checkRevive()
 
   if (!Capacitor.isNativePlatform()) return
+
+  watchBackButton()
 
   try {
     const last = Number(localStorage.getItem(CHECK_KEY) || 0)

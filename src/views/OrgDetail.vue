@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { goBack } from '@/nav'
 import { getOrgDetail, getOrgMembers, getOrgScores } from '@/api'
 import { currentAccount as acc } from '@/store/account'
 
@@ -193,7 +194,7 @@ onMounted(load)
 <template>
   <div class="page-plain orgd">
     <header class="hd">
-      <button class="back" @click="router.back()">
+      <button class="back" @click="goBack()">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 5-7 7 7 7"/></svg>
       </button>
       <h1>{{ info?.ZZMC || '组织' }}</h1>

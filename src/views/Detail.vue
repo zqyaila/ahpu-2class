@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { goBack } from '@/nav'
 import { getDetail, enrol, cancelEnrol, getPersonQdJl, parseTime, fmtTime, relativeFromNow, activityPhase, signContentExpireAt } from '@/api'
 import type { ActivityDetail } from '@/api/types'
 import { settings, humanMinutes } from '@/store/settings'
@@ -438,7 +439,7 @@ onMounted(load)
 <template>
   <div class="page-plain detail">
     <div class="topbar">
-      <button class="circle-btn" @click="router.back()">
+      <button class="circle-btn" @click="goBack()">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 5-7 7 7 7"/></svg>
       </button>
       <button class="circle-btn" :class="{ on: remindOn }" @click="showRemind = true">

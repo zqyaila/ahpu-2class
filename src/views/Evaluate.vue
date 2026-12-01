@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { goBack } from '@/nav'
 import { getPjTags, getMyEvaluate, submitEvaluate, getDetail } from '@/api'
 
 const route = useRoute()
@@ -89,7 +90,7 @@ async function doSubmit() {
     })
     if (r.ok) {
       showToast('评价成功')
-      setTimeout(() => router.back(), 900)
+      setTimeout(() => goBack(), 900)
     } else {
       showToast(r.msg)
     }
@@ -106,7 +107,7 @@ onMounted(load)
 <template>
   <div class="page-plain ev">
     <header class="hd">
-      <button class="back" @click="router.back()">
+      <button class="back" @click="goBack()">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 5-7 7 7 7"/></svg>
       </button>
       <h1>活动评价</h1>
