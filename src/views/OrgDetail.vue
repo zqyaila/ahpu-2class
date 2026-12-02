@@ -89,7 +89,21 @@ const settled = computed(() => {
     }
   })
 
-  const sorted = rows.sort((a, b) => b.total - a.total)
+  // 排序：先比二课成绩，同分（并列）再看学识总量——基础 + 发展学时多的排前面。
+  // 名次仍然「同分同名次」，只有展示顺序按学识分先后；学识也一样多时依次比
+  // 基础、发展，最后按学号兜底，保证每次进来顺序稳定。
+  const xueShi = (r: any) => (Number(r.SUMXS) || 0) + (Number(r.SUMFZXS) || 0)
+  const sorted = rows.sort((a, b) => {
+    if (b.total !== a.total) return b.total - a.total
+    if (xueShi(b) !== xueShi(a)) return xueShi(b) - xueShi(a)
+    if ((Number(b.SUMXS) || 0) !== (Number(a.SUMXS) || 0)) {
+      return (Number(b.SUMXS) || 0) - (Number(a.SUMXS) || 0)
+    }
+    if ((Number(b.SUMFZXS) || 0) !== (Number(a.SUMFZXS) || 0)) {
+      return (Number(b.SUMFZXS) || 0) - (Number(a.SUMFZXS) || 0)
+    }
+    return String(a.XH || '').localeCompare(String(b.XH || ''))
+  })
   let lastTotal = -1
   let lastRank = 0
   sorted.forEach((r, i) => {
@@ -279,7 +293,10 @@ onMounted(load)
               </div>
             </div>
             <p class="rule">{{ tierHint }}</p>
-            <p class="rule sub">二课成绩 = 基础得分 × 60% + 发展得分 × 40%；名次下方为两科学时与各自学识排名。</p>
+            <p class="rule sub">
+              二课成绩 = 基础得分 × 60% + 发展得分 × 40%；名次下方为两科学时与各自学识排名。
+              二课成绩相同即为并列名次，并列中按学识总量（基础 + 发展学时）从多到少排列。
+            </p>
           </div>
         </div>
       </template>
