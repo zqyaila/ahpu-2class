@@ -51,6 +51,8 @@ export interface EnrolResult {
   ok: boolean
   /** 报名后应显示的按钮文案 */
   status: string
+  /** 服务端 code：用来区分「服务器繁忙」这类可重试错误和真失败 */
+  code?: number
   raw: any
 }
 
@@ -69,9 +71,9 @@ export async function enrol(acid: string, cy: string[] = []): Promise<EnrolResul
     cookie: currentCookie.value
   })
   if (resp.code !== 200) {
-    return { ok: false, status: resp.msg || '报名失败', raw: resp }
+    return { ok: false, status: resp.msg || '报名失败', code: resp.code, raw: resp }
   }
-  return { ok: true, status: resp.data || '报名成功', raw: resp }
+  return { ok: true, status: resp.data || '报名成功', code: resp.code, raw: resp }
 }
 
 /**

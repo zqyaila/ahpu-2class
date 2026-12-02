@@ -548,7 +548,11 @@ onBeforeUnmount(() => {
             <span class="track"><i class="thumb" /></span>
             <span class="lbl">开抢自动报名</span>
           </label>
-          <span v-if="f.result" class="res" :class="{ ok: f.result.ok }">
+          <span
+            v-if="f.result"
+            class="res"
+            :class="{ ok: f.result.ok, wait: f.result.kind === 'retry' || f.result.kind === 'warm' }"
+          >
             {{ f.result.ok ? '已自动报名' : f.result.msg }}
           </span>
           <button class="rm" @click="onRemove(f.acid)">移除</button>
@@ -961,6 +965,11 @@ onBeforeUnmount(() => {
 
 .res.ok {
   color: var(--md-primary);
+}
+
+/* 重试中/会话预热提示：不是失败，用中性色，别让人以为已经没戏了 */
+.res.wait {
+  color: var(--md-on-surface-3);
 }
 
 .rm {

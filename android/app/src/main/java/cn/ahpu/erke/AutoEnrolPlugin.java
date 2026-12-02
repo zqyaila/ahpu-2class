@@ -27,10 +27,12 @@ import java.util.Map;
  * 而用户往往在开抢那一刻根本没看手机。这里把时刻交给 AlarmManager，
  * 到点由 AutoEnrolReceiver 在后台直接发请求，不依赖 App 是否在前台。
  *
- * 每个活动排三个闹钟：
- *   slot 0  开抢 +0.8s  首次提交
- *   slot 1  开抢 +21s   首次失败时补一次（ROM 延迟、瞬时网络抖动都能兜住）
- *   slot 2  开抢 -3min  会话续期探测，过期就提前通知用户
+ * 每个活动最多排四个闹钟：
+ *   slot 0  开抢 +0.8s   首次提交（之后在 Receiver 里按 300ms/1s 的节奏继续重试，
+ *                        服务器繁忙、超时这类都算"还没结束"）
+ *   slot 1  开抢 +21s    兼容旧任务：补发点。新任务由 Receiver 自己链式重排
+ *   slot 2  开抢 -3min   会话续期探测，过期就提前通知用户
+ *   slot 3  开抢 -60min  更早的一次探测（App 在前台时前端会真的静默重登一次）
  *
  * 存储用 SharedPreferences 而不是传 Intent extra：
  * 闹钟触发时进程可能是冷的，额外的序列化数据不如落地存储可靠。
@@ -47,6 +49,13 @@ public class AutoEnrolPlugin extends Plugin {
     static final int SLOT_FIRST = 0;
     static final int SLOT_RETRY = 1;
     static final int SLOT_WARM = 2;
+    /** 开抢前 1 小时的提前探测（后台只能探活，前台会顺手静默重登） */
+    static final int SLOT_PREWARM = 3;
+    /** -30 分钟、-10 分钟各再探一次：学校会话空闲 30 分钟就废，多探几次才能保证开抢时是活的 */
+    static final int SLOT_WARM_EARLY = 4;
+    static final int SLOT_WARM_MID = 5;
+    /** 取消闹钟时要覆盖到的最大 slot */
+    static final int SLOT_MAX = SLOT_WARM_MID;
     /** 首次提交的偏移：给服务器一点容差 */
     static final long OFFSET_FIRST = 800;
     /** 补发偏移：够用户还没来得及手动操作，也够一次网络重试 */
@@ -57,6 +66,7 @@ public class AutoEnrolPlugin extends Plugin {
         String acid = call.getString("acid");
         Double atD = call.getDouble("at");
         Double warmD = call.getDouble("warmAt");
+        Double prewarmD = call.getDouble("prewarmAt");
         String uid = call.getString("uid");
         String cookie = call.getString("cookie");
         String name = call.getString("name", "");
@@ -68,6 +78,7 @@ public class AutoEnrolPlugin extends Plugin {
 
         long at = atD.longValue();
         long warmAt = warmD == null ? 0 : warmD.longValue();
+        long prewarmAt = prewarmD == null ? 0 : prewarmD.longValue();
         Context ctx = getContext();
 
         try {
@@ -75,17 +86,19 @@ public class AutoEnrolPlugin extends Plugin {
             job.put("acid", acid);
             job.put("at", at);
             job.put("warmAt", warmAt);
+            job.put("prewarmAt", prewarmAt);
             job.put("uid", uid);
             job.put("cookie", cookie);
             job.put("name", name == null ? "" : name);
             job.put("attempts", 0);
+            job.put("bursts", 0);
             prefs(ctx).edit().putString(JOB_PREFIX + acid, job.toString()).apply();
         } catch (Exception e) {
             call.reject("保存失败: " + e.getMessage());
             return;
         }
 
-        scheduleAll(ctx, acid, at, warmAt);
+        scheduleAll(ctx, acid, at, warmAt, prewarmAt);
         call.resolve();
     }
 
@@ -100,7 +113,7 @@ public class AutoEnrolPlugin extends Plugin {
         prefs(ctx).edit().remove(JOB_PREFIX + acid).apply();
         AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
         if (am != null) {
-            for (int slot = 0; slot <= SLOT_WARM; slot++) {
+            for (int slot = 0; slot <= SLOT_MAX; slot++) {
                 am.cancel(pendingIntent(ctx, acid, slot));
             }
         }
@@ -204,7 +217,8 @@ public class AutoEnrolPlugin extends Plugin {
 
     static PendingIntent pendingIntent(Context ctx, String acid, int slot) {
         Intent i = new Intent(ctx, AutoEnrolReceiver.class);
-        i.setAction(slot == SLOT_WARM ? ACTION_WARM : ACTION_RUN);
+        boolean warmSlot = slot >= SLOT_WARM;
+        i.setAction(warmSlot ? ACTION_WARM : ACTION_RUN);
         i.putExtra("acid", acid);
         i.putExtra("slot", slot);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
@@ -213,13 +227,25 @@ public class AutoEnrolPlugin extends Plugin {
         return PendingIntent.getBroadcast(ctx, acid.hashCode() * 10 + slot, i, flags);
     }
 
-    /** 三个闹钟一起排：首次、补发、会话续期 */
-    static void scheduleAll(Context ctx, String acid, long start, long warmAt) {
+    /**
+     * 报名闹钟 + 四个探活点（-60、-30、-10、-3 分钟）。
+     * 探活点按开抢时间推算而不是用调用方传的 prewarmAt：前端只在"离得还远"时传，
+     * 而这里每个点都必须排上——学校会话空闲 30 分钟就作废，多探几次才能保证开抢那一刻是活的。
+     */
+    static void scheduleAll(Context ctx, String acid, long start, long warmAt, long prewarmAt) {
         long now = System.currentTimeMillis();
         alarmAt(ctx, acid, SLOT_FIRST, start + OFFSET_FIRST);
         alarmAt(ctx, acid, SLOT_RETRY, start + OFFSET_RETRY);
-        if (warmAt > now + 3000) {
-            alarmAt(ctx, acid, SLOT_WARM, warmAt);
+
+        long[] probeAts = {
+            start - 60 * 60 * 1000L,
+            start - 30 * 60 * 1000L,
+            start - 10 * 60 * 1000L,
+            warmAt > 0 ? warmAt : start - 3 * 60 * 1000L
+        };
+        int[] slots = {SLOT_PREWARM, SLOT_WARM_EARLY, SLOT_WARM_MID, SLOT_WARM};
+        for (int i = 0; i < slots.length; i++) {
+            if (probeAts[i] > now + 3000) alarmAt(ctx, acid, slots[i], probeAts[i]);
         }
     }
 
@@ -238,8 +264,8 @@ public class AutoEnrolPlugin extends Plugin {
         }
     }
 
-    /** 开机后按存储里的任务重新排一遍（三个 slot 一起） */
-    static void reschedule(Context ctx, String acid, long start, long warmAt) {
-        scheduleAll(ctx, acid, start, warmAt);
+    /** 开机后按存储里的任务重新排一遍（四个 slot 一起） */
+    static void reschedule(Context ctx, String acid, long start, long warmAt, long prewarmAt) {
+        scheduleAll(ctx, acid, start, warmAt, prewarmAt);
     }
 }

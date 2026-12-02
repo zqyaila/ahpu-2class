@@ -14,10 +14,15 @@ export interface AutoEnrolResult {
   msg: string
   /** 由后台闹钟执行（区别于 App 前台定时器执行） */
   background?: boolean
-  /** 已尝试次数，网络类失败要允许重试几次 */
+  /** 已尝试次数 */
   attempts?: number
-  /** enrol = 报名结果；warm = 开抢前会话续期的探测结果（不参与报名状态判断） */
-  kind?: 'enrol' | 'warm'
+  /**
+   * enrol = 终态结果（成功或不再重试的失败）
+   * warm = 开抢前会话预热/续期的结果（不参与报名状态判断）
+   * retry = 可重试的临时失败，轮询会继续（如「服务器繁忙」），界面显示"正在重试"
+   * fatal = 明确失败且重试无用（名额已满、参数错、登录失效），已停止
+   */
+  kind?: 'enrol' | 'warm' | 'retry' | 'fatal'
 }
 
 export interface Favorite {
