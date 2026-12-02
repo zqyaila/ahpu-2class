@@ -35,6 +35,7 @@ import {
   soonStale
 } from '@/store/soon'
 import { maybePromptKeepAlive } from '@/keepalive'
+import { silentRelogin } from '@/session'
 import {
   scheduleNative,
   cancelNativeSchedule,
@@ -243,6 +244,66 @@ function refresh() {
 /* ---------- 收藏 / 自动报名 ---------- */
 function openFav(f: Favorite) {
   router.push(`/detail/${f.acid}`)
+}
+
+/* ---------- 抢课前手动刷新登录 ---------- */
+const relogin = ref<'idle' | 'busy' | 'ok' | 'fail'>('idle')
+let reloginTimer: any = null
+
+const reloginTip = computed(() => {
+  switch (relogin.value) {
+    case 'busy':
+      return '正在通过认证中心换一张新会话…'
+    case 'ok':
+      return '登录已刷新，开抢时用的就是这张新会话'
+    case 'fail':
+      return '认证中心也没会话了，需要重新登录一次才抢得了'
+    default:
+      return '学校会话放久了会失效，抢课前点一下换成新鲜的'
+  }
+})
+
+const reloginLabel = computed(() => {
+  switch (relogin.value) {
+    case 'busy':
+      return '刷新中…'
+    case 'ok':
+      return '已刷新'
+    case 'fail':
+      return '去登录'
+    default:
+      return '刷新登录'
+  }
+})
+
+/**
+ * 手动刷新一次学校会话。
+ *
+ * 以前是开抢前每 20 分钟自动静默重登一次，但短时间内反复换 JSESSIONID
+ * 容易撞上认证中心的风控（弹验证码、二次校验），而且静默重登要起一次 WebView，
+ * 后台还会被系统拦。改成用户主动点：什么时候换由人决定，频率也自然降下来了。
+ */
+async function refreshLogin() {
+  if (relogin.value === 'busy') return
+  if (reloginTimer) clearTimeout(reloginTimer)
+  relogin.value = 'busy'
+  const ok = await silentRelogin(true)
+  relogin.value = ok ? 'ok' : 'fail'
+  if (ok) {
+    reloginTimer = setTimeout(() => {
+      if (relogin.value === 'ok') relogin.value = 'idle'
+    }, 5000)
+  }
+}
+
+function onReloginTap() {
+  if (relogin.value === 'fail') {
+    // 静默登录都拿不到会话了，只能走一次真正的登录页
+    relogin.value = 'idle'
+    router.replace({ path: '/login', query: { auto: '1', redirect: '/home' } }).catch(() => {})
+    return
+  }
+  refreshLogin()
 }
 
 /** 真正开始守一个活动的开抢：检查权限 + 排闹钟 */
@@ -496,6 +557,18 @@ onBeforeUnmount(() => {
     >
       {{ ignoreFilter ? '恢复筛选' : `有 ${hiddenCount} 个被筛选隐藏，点此查看全部` }}
     </button>
+
+    <!-- 我的收藏：抢课前手动把会话换成新鲜的（定时自动换太频繁，容易被认证中心风控） -->
+    <div v-if="isFavTab && NATIVE" class="login-bar" :class="relogin">
+      <span class="lb-dot" />
+      <div class="lb-body">
+        <strong>账号登录</strong>
+        <span>{{ reloginTip }}</span>
+      </div>
+      <button class="lb-btn" :disabled="relogin === 'busy'" @click="onReloginTap">
+        {{ reloginLabel }}
+      </button>
+    </div>
 
     <div v-if="loadingFirst" class="list">
       <div v-for="i in 4" :key="i" class="sk-card">
@@ -874,6 +947,95 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* 收藏页顶部的登录状态条 */
+.login-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-md);
+  background: var(--md-surface);
+  box-shadow: var(--shadow-1);
+}
+
+.lb-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--md-success);
+}
+
+.login-bar.busy .lb-dot {
+  background: var(--md-warning);
+  animation: lb-blink 1s ease-in-out infinite;
+}
+
+.login-bar.ok .lb-dot {
+  background: var(--md-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-success) 22%, transparent);
+}
+
+.login-bar.fail .lb-dot {
+  background: var(--md-error);
+}
+
+@keyframes lb-blink {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+.lb-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lb-body strong {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.lb-body span {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--md-on-surface-3);
+}
+
+.lb-btn {
+  flex: none;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-size: 12px;
+  font-weight: 650;
+  transition: transform 0.12s, opacity 0.15s;
+}
+
+.lb-btn:active {
+  transform: scale(0.95);
+}
+
+.lb-btn:disabled {
+  opacity: 0.6;
+}
+
+.login-bar.ok .lb-btn {
+  background: var(--md-success-container);
+  color: var(--md-success);
+}
+
+.login-bar.fail .lb-btn {
+  background: var(--md-error-container);
+  color: var(--md-error);
 }
 
 /* 收藏项：卡片 + 下方一条自动报名操作栏 */

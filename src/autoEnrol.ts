@@ -14,13 +14,16 @@
  * 所以结果分了四种 kind（enrol / retry / fatal / warm），界面据此显示"正在重试"还是"失败"。
  *
  * 关于掉登录：学校会话是空闲超时制，收藏后放一夜再抢必然失效。
- * 因此开抢前 1 小时内每 20 分钟做一次静默重登（把会话续成新鲜的），
- * 开抢前 3 分钟再探一次底；后台那一路只能探活 + 通知用户手动登录。
+ * 但自动换会话不能太频繁——短时间内反复换 JSESSIONID 容易被认证中心风控
+ * （弹验证码/二次校验），真正换一次会话还得走 WebView，代价不小。
+ * 所以这里不再定时静默重登，改成：
+ *   - 开抢前 1 小时、3 分钟各由原生探活一次，失效就通知用户手动救场；
+ *   - 用户在「我的收藏」里点「刷新登录」时，才真正换一张新会话。
+ * 请求层遇到会话失效时仍会就地自愈（那是被动触发，不是定时刷）。
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { enrol } from '@/api'
 import { SessionExpiredError } from '@/api/client'
-import { silentRelogin } from '@/session'
 import { currentUid, currentCookie } from '@/store/account'
 import { allFavorites, enrolStartOf, setResult } from '@/store/favorite'
 
@@ -46,11 +49,12 @@ const NEAR_WINDOW_MS = 60_000
  */
 const REQ_TIMEOUT_MS = 8_000
 
-/** 开抢前 1 小时开始预热会话 */
+/**
+ * 开抢前的探活点。原生只做一次「会话还有效吗」的查询，不换会话，
+ * 失效就提醒用户手动登录；真正换会话留给用户点「刷新登录」。
+ */
 const PREWARM_LEAD_MS = 60 * 60 * 1000
-/** 预热刷新间隔：学校会话空闲 30 分钟就废，20 分钟续一次刚好接得住 */
-const PREWARM_GAP_MS = 20 * 60 * 1000
-/** 开抢前 3 分钟（原生那路会探活，这里给前台的兜底节奏） */
+/** 开抢前 3 分钟再探一次底 */
 const PREFLIGHT_LEAD_MS = 3 * 60 * 1000
 
 /** 可重试：服务器繁忙、超时、网关错误，都是"等会儿再来" */
@@ -68,8 +72,6 @@ let running = false
 const inFlight = new Set<string>()
 /** 每次尝试的序号：请求超时后原来那次才返回时，不能让它覆盖新结果 */
 const seq = new Map<string, number>()
-/** 预热进行中（静默登录要十几秒，别被 10 秒一次的 tick 重复触发） */
-let prewarming = false
 
 type Verdict = 'ok' | 'retry' | 'fatal'
 
@@ -219,99 +221,10 @@ async function tryEnrol(acid: string) {
   }
 }
 
-/* ---------------- 开抢前：会话预热 ---------------- */
-
-interface PrewarmRec {
-  at: number
-  tries: number
-  ok: boolean
-}
-
-const PREWARM_KEY = 'erke.prewarm.v1'
-
-function prewarmKey(acid: string, start: number): string {
-  return `${acid}@${start}`
-}
-
-function readPrewarm(acid: string, start: number): PrewarmRec | null {
-  try {
-    const all = JSON.parse(localStorage.getItem(PREWARM_KEY) || '{}') || {}
-    const r = all[prewarmKey(acid, start)]
-    if (!r || typeof r.at !== 'number') return null
-    return { at: r.at, tries: Number(r.tries) || 0, ok: !!r.ok }
-  } catch {
-    return null
-  }
-}
-
-function writePrewarm(acid: string, start: number, rec: PrewarmRec) {
-  try {
-    const all = JSON.parse(localStorage.getItem(PREWARM_KEY) || '{}') || {}
-    const now = Date.now()
-    // 顺手清理上一轮（同一活动更早的开抢）的过期记录，别让 localStorage 越攒越大
-    for (const k of Object.keys(all)) {
-      if (now - (Number(all[k]?.at) || 0) > 3 * 24 * 3600 * 1000) delete all[k]
-    }
-    all[prewarmKey(acid, start)] = rec
-    localStorage.setItem(PREWARM_KEY, JSON.stringify(all))
-  } catch {
-    /* 记不上最多多刷一次会话 */
-  }
-}
-
-/**
- * 开抢前 1 小时内，每 20 分钟把会话换成新鲜的。
- *
- * 用户原话是"开抢前一小时退出登录重新登录"。真去退登会把认证中心的
- * 单点登录票也清掉，反而要重新输密码；而且 1 小时前换的会话，到开抢时
- * 早被空闲超时废了（学校 session 大约 30 分钟不作废）。所以做成
- * 「提前 1 小时开始，每 20 分钟静默重登一次，直到开抢前 3 分钟」——
- * 效果是开抢那一刻手里的 cookie 一定是活跃的，而且全程不用输密码。
- */
-async function prewarmIfDue(now: number): Promise<void> {
-  if (!NATIVE) return
-  if (prewarming) return
-  // 后台不放静默登录窗口：系统本来就拦，失败也会被记成"登录失效"，误报
-  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
-
-  const due = allFavorites().filter((f) => {
-    if (!f.autoEnrol) return false
-    const s = enrolStartOf(f)
-    if (s === null) return false
-    const lead = s - now
-    // 只在这一段做：开抢前 1 小时 ~ 3 分钟
-    return lead <= PREWARM_LEAD_MS && lead > PREFLIGHT_LEAD_MS
-  })
-  if (!due.length) return
-
-  prewarming = true
-  try {
-    for (const f of due) {
-      const start = enrolStartOf(f)!
-      const rec = readPrewarm(f.acid, start)
-      if (rec?.ok && now - rec.at < PREWARM_GAP_MS) continue
-      if (rec && !rec.ok && now - rec.at < PREWARM_GAP_MS) continue
-      const ok = await silentRelogin(true)
-      writePrewarm(f.acid, start, { at: Date.now(), tries: (rec?.tries || 0) + 1, ok })
-      if (!ok) {
-        // 提前一小时就告诉用户，比开抢那一刻静默失败强
-        setResult(f.acid, {
-          at: Date.now(),
-          ok: false,
-          msg: '登录已失效，趁现在重新登录一次，否则开抢会失败',
-          kind: 'warm'
-        })
-      }
-    }
-  } finally {
-    prewarming = false
-  }
-}
+/* ---------------- 开抢前：只探活，不换会话 ---------------- */
 
 async function tick() {
   const now = Date.now()
-  // 预热要十几秒，不能阻塞轮询节奏，也不该让下一轮等它
-  prewarmIfDue(now).catch(() => {})
   const due = allFavorites().filter((f) => {
     const s = enrolStartOf(f)
     return s !== null && shouldTry(f, s, now)
@@ -364,7 +277,7 @@ export async function scheduleNative(f: any) {
   if (!uid || !cookie) return
 
   const now = Date.now()
-  // 开抢前 1 小时：后台探活（App 在前台时这一时刻也会触发真正的静默重登）
+  // 开抢前 1 小时：后台探活。只查会话还能不能用，不换会话（换会话交给用户在收藏页手动点）
   const prewarmAt = start - PREWARM_LEAD_MS > now + 5000 ? start - PREWARM_LEAD_MS : 0
   // 开抢前 3 分钟：再探一次，过期就立刻通知用户救场
   const warmAt = start - PREFLIGHT_LEAD_MS > now + 5000 ? start - PREFLIGHT_LEAD_MS : 0
