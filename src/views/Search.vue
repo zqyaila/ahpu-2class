@@ -71,7 +71,7 @@ async function doSearch(reset = false) {
   } catch (e: any) {
     errorMsg.value = e?.message || '搜索失败'
     if (e?.name === 'SessionExpiredError') {
-      router.replace({ path: '/login', query: { auto: '1', redirect: '/search' } })
+      router.replace({ path: '/login', query: { auto: '1', redirect: '/search' } }).catch(() => {})
     }
   } finally {
     loading.value = false

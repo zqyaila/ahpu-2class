@@ -34,11 +34,21 @@ const router = createRouter({
 router.beforeEach((to) => {
   // 添加账号场景：已登录也要允许进入登录页（带 add=1 标记）
   const adding = to.query.add === '1'
+  /**
+   * 会话失效被踢回登录页的标记。
+   *
+   * 这种情况下账号还留在 store 里（cookie 只是过期了，没被删），如果按
+   * 「已登录就不许进登录页」处理，会被弹回首页 → 首页请求又失败 → 又跳登录 →
+   * 又被弹回首页，无限循环。用户看到的只是反复出现的「操作受限，请联系管理员」，
+   * 唯一的出路是先去设置里退出登录（把账号删掉）才能进登录页。
+   * 所以这两个 query 必须放行。
+   */
+  const expired = to.query.auto === '1' || to.query.expired === '1'
 
   if (!to.meta.public && !isLoggedIn.value) {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
-  if (to.path === '/login' && isLoggedIn.value && !adding) {
+  if (to.path === '/login' && isLoggedIn.value && !adding && !expired) {
     return { path: '/home' }
   }
   return true

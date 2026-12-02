@@ -155,7 +155,7 @@ async function loadScores() {
     await loadAllScores()
   } catch (e: any) {
     if (e?.name === 'SessionExpiredError') {
-      router.replace({ path: '/login', query: { auto: '1', redirect: route.fullPath } })
+      router.replace({ path: '/login', query: { auto: '1', redirect: route.fullPath } }).catch(() => {})
       return
     }
     scoreError.value = e?.message || '成绩单加载失败'
@@ -177,7 +177,7 @@ async function load() {
     if (d?.isAdmin) loadScores()
   } catch (e: any) {
     if (e?.name === 'SessionExpiredError') {
-      router.replace({ path: '/login', query: { auto: '1', redirect: route.fullPath } })
+      router.replace({ path: '/login', query: { auto: '1', redirect: route.fullPath } }).catch(() => {})
     }
   } finally {
     loading.value = false

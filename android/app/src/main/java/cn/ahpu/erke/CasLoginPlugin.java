@@ -1,6 +1,8 @@
 package cn.ahpu.erke;
 
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
 import android.webkit.CookieManager;
 import android.webkit.WebStorage;
 
@@ -17,6 +19,9 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 @CapacitorPlugin(name = "CasLogin")
 public class CasLoginPlugin extends Plugin {
 
+    /** 静默登录最多等这么久；Activity 的自身超时是 12 秒，这里留出余量 */
+    private static final long SILENT_TIMEOUT_MS = 15000;
+
     private static volatile PluginCall pending;
 
     @PluginMethod
@@ -28,16 +33,21 @@ public class CasLoginPlugin extends Plugin {
             return;
         }
         pending = call;
-        Intent i = new Intent(getContext(), CasLoginActivity.class);
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        getContext().startActivity(i);
+        try {
+            Intent i = new Intent(getContext(), CasLoginActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+        } catch (Exception e) {
+            pending = null;
+            call.reject("无法打开登录窗口：" + (e.getMessage() == null ? "未知原因" : e.getMessage()));
+        }
     }
 
     /**
      * 静默重新登录：地址栏都不出现，靠认证中心的 CASTGC 直接换一张新会话票。
      *
      * 只在业务会话失效（JSESSIONID 过期）时用。认证中心若也没了会话，
-     * SilentLoginActivity 会 9 秒内自己退出并 reject，由 JS 决定要不要引导用户手动登录。
+     * SilentLoginActivity 会自己退出并 reject，由 JS 决定要不要引导用户手动登录。
      */
     @PluginMethod
     public void silent(PluginCall call) {
@@ -46,9 +56,25 @@ public class CasLoginPlugin extends Plugin {
             return;
         }
         pending = call;
-        Intent i = new Intent(getContext(), SilentLoginActivity.class);
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
-        getContext().startActivity(i);
+        try {
+            Intent i = new Intent(getContext(), SilentLoginActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            getContext().startActivity(i);
+        } catch (Exception e) {
+            pending = null;
+            call.reject("无法启动静默登录：" + (e.getMessage() == null ? "未知原因" : e.getMessage()));
+            return;
+        }
+        // 系统可能静默拦掉后台启动 Activity——不抛异常，但窗口根本没创建，
+        // 那样 deliver 永远等不到，JS 侧 await 会一直挂着（界面就卡在加载中）。
+        // 兜一层超时，比让调用方无限等待好。
+        final PluginCall once = call;
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (pending == once) {
+                pending = null;
+                once.reject("静默登录没有响应");
+            }
+        }, SILENT_TIMEOUT_MS);
     }
 
     /**

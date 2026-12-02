@@ -97,7 +97,7 @@ async function load(t: TabKey, force = false) {
   } catch (e: any) {
     errorMsg.value = e?.message || '加载失败'
     if (e?.name === 'SessionExpiredError') {
-      router.replace({ path: '/login', query: { auto: '1', redirect: '/my' } })
+      router.replace({ path: '/login', query: { auto: '1', redirect: '/my' } }).catch(() => {})
     }
   } finally {
     loading.value = false

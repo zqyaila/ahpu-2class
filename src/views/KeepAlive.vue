@@ -2,6 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { goBack } from '@/nav'
+import { lastSessionFailure, type SessionFailure } from '@/session'
 import {
   KEEPALIVE_NATIVE,
   ITEM_TEXT,
@@ -24,6 +25,8 @@ const loading = ref(true)
 const busy = ref(false)
 const crash = ref<CrashInfo | null>(null)
 const showStack = ref(false)
+/** 最近一次自动重登失败的原因，用来判断卡在哪一步 */
+const sessionFail = ref<SessionFailure | null>(null)
 
 /** 三项可以查状态的授权 */
 const rows = computed(() => {
@@ -49,12 +52,16 @@ async function loadCrash() {
 
 function onVisible() {
   // 从系统设置页回来时刷新，否则用户明明授权了这里还显示"未开启"
-  if (!document.hidden) load()
+  if (!document.hidden) {
+    load()
+    sessionFail.value = lastSessionFailure()
+  }
 }
 
 onMounted(() => {
   load()
   loadCrash()
+  sessionFail.value = lastSessionFailure()
   document.addEventListener('visibilitychange', onVisible)
 })
 
@@ -90,6 +97,12 @@ async function doClearCrash() {
   await clearCrash()
   crash.value = null
   showStack.value = false
+}
+
+function fmtTime(ts: number): string {
+  const d = new Date(ts)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 </script>
 
@@ -212,6 +225,19 @@ async function doClearCrash() {
           另外有些厂商还有自家开关（如小米的「后台弹出界面」「锁屏显示」、华为的「关联启动」），
           没有公开接口可查，需要的话在应用信息里逐项允许。
         </p>
+
+        <!-- 上次自动重登卡在哪一步 -->
+        <section v-if="sessionFail" class="card sec crash">
+          <div class="sec-hd">
+            <h2>上次登录失效</h2>
+            <span class="badge">{{ fmtTime(sessionFail.at) }}</span>
+          </div>
+          <p class="sec-desc">{{ sessionFail.reason }}</p>
+          <p class="hint">
+            这是自动重新登录失败时留下的原因。如果一直是同一条，说明认证中心那边的会话也过期了，
+            需要手动登录一次；如果提示是超时或被打断，则是静默窗口没能走完流程。
+          </p>
+        </section>
 
         <!-- 上次异常退出的诊断信息 -->
         <section v-if="crash" class="card sec crash">

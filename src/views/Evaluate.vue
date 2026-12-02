@@ -67,7 +67,7 @@ async function load() {
   } catch (e: any) {
     errMsg.value = e?.message || '加载失败'
     if (e?.name === 'SessionExpiredError') {
-      router.replace({ path: '/login', query: { auto: '1', redirect: route.fullPath } })
+      router.replace({ path: '/login', query: { auto: '1', redirect: route.fullPath } }).catch(() => {})
     }
   } finally {
     loading.value = false

@@ -202,7 +202,7 @@ async function load(type: ListType, reset = false) {
     states[type] = 'idle'
     errorMsg.value = e?.message || '加载失败'
     if (e?.name === 'SessionExpiredError') {
-      router.replace({ path: '/login', query: { auto: '1', redirect: '/home' } })
+      router.replace({ path: '/login', query: { auto: '1', redirect: '/home' } }).catch(() => {})
     }
   }
 }

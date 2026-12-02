@@ -3,6 +3,7 @@ import { ref, onMounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { registerPlugin, Capacitor } from '@capacitor/core'
 import { upsertAccount } from '@/store/account'
+import { silentRelogin } from '@/session'
 import { getUserDetail } from '@/api'
 import { inferCollege } from '@/data/colleges'
 
@@ -18,8 +19,18 @@ const manualCookie = ref('')
 const showManual = ref(false)
 const tapCount = ref(0)
 
+/**
+ * 会话失效后自动重登的次数。
+ *
+ * 必须有上限：静默重登"成功"但服务端其实仍然不认这个会话时，
+ * 「跳登录 → 重登成功 → 回页面 → 又失效 → 再跳登录」会变成死循环，
+ * 比现在的表现更糟。试两次还不行就停在这里等用户操作。
+ */
+const AUTO_KEY = 'erke.login.autoTries'
+
 /** 登录成功后的去向：添加账号则回账号列表，否则按 redirect 走 */
 function afterLogin() {
+  sessionStorage.removeItem(AUTO_KEY)
   if (route.query.add === '1') {
     router.replace('/accounts')
     return
@@ -52,10 +63,22 @@ onMounted(async () => {
   }
 
   // 会话过期被踢回来时自动重试一次：
-  // CAS 的 SSO 会话若还在，WebView 打开登录页会自动跳回，用户无需输密码
+  // 先再试一次静默重登（跳转这一段 WebView 通常已经就绪，成功率比请求层那一次高），
+  // 静默拿不到会话再打开可见登录窗口——认证中心的会话若还在，用户会看到它一闪而过。
   if (route.query.auto === '1' && Capacitor.isNativePlatform()) {
-    setTimeout(() => {
-      if (!loading.value && !clearing.value) doLogin()
+    const tries = Number(sessionStorage.getItem(AUTO_KEY) || 0)
+    if (tries >= 2) {
+      error.value = '自动重新登录没成功，请点下面的按钮手动登录一次'
+      return
+    }
+    sessionStorage.setItem(AUTO_KEY, String(tries + 1))
+    setTimeout(async () => {
+      if (loading.value || clearing.value) return
+      if (await silentRelogin(true)) {
+        afterLogin()
+        return
+      }
+      doLogin()
     }, 400)
   }
 })
@@ -183,6 +206,10 @@ function applyManual() {
         <span v-if="clearing">正在退出上一位账号的登录状态…</span>
         <span v-else-if="route.query.add === '1'">
           {{ isNative ? '已退出上一位账号，请使用新学号登录' : '浏览器可能保留上次认证；若自动登录了同一账号，请先在浏览器退出统一认证' }}
+        </span>
+        <span v-else-if="route.query.auto === '1'">
+          登录状态已过期，正在重新登录。认证中心的会话还在时会自动进入；
+          需要输密码说明那边的会话也过期了，登录一次即可，不用先退出登录。
         </span>
         <span v-else>使用学校统一身份认证登录，需在跳转页面完成一次滑块验证</span>
       </div>
