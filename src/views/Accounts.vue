@@ -3,6 +3,7 @@ import { useRouter } from 'vue-router'
 import { goBack } from '@/nav'
 import { accountState, currentAccount, switchAccount, removeAccount } from '@/store/account'
 import { allFavorites } from '@/store/favorite'
+import { coEnrol } from '@/store/coEnrol'
 import { cancelNativeSchedule } from '@/autoEnrol'
 
 const router = useRouter()
@@ -28,6 +29,9 @@ function del(id: string, name?: string) {
   }
   // 先把这个人排着的后台报名全部撤销，别删了账号还在拿旧会话替人抢
   for (const f of allFavorites(id)) cancelNativeSchedule(f.acid, id)
+  // 共同报名的排除名单里也别留着他的 uid（同名重新登录时会被莫名跳过）
+  const i = coEnrol.skip.indexOf(id)
+  if (i >= 0) coEnrol.skip.splice(i, 1)
   removeAccount(id)
   if (!accountState.accounts.length) router.replace('/login')
 }

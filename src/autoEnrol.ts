@@ -26,7 +26,8 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { enrol } from '@/api'
 import { SessionExpiredError } from '@/api/client'
-import { accountOf, currentUid } from '@/store/account'
+import { accountOf, accountState, currentUid } from '@/store/account'
+import { coEnrol, coEnrolActivity } from '@/store/coEnrol'
 import { autoEnrolFavorites, enrolStartOf, setResult, type Favorite } from '@/store/favorite'
 
 const AutoEnrol = registerPlugin<any>('AutoEnrol')
@@ -162,6 +163,35 @@ function nextDelay(now: number): number {
   return delay
 }
 
+/* ---------------- 共同报名联动 ---------------- */
+
+/** 同一个「谁 + 哪个活动」只扩散一次，避免每轮重试都发一遍 */
+const spreadDone = new Set<string>()
+
+/**
+ * 自己抢上之后，顺手用其他人还没报的账号也报一遍。
+ * 这是"搭把手"，失败不改变自己的结论，所以全程吞错。
+ * 后台由原生广播接手时不会扩散（原生侧拿不到其他账号的 cookie）。
+ */
+async function spreadCoEnrol(f: Favorite) {
+  if (!coEnrol.on) return
+  const tk = `${f.uid}@${f.acid}`
+  if (spreadDone.has(tk)) return
+  const partners = accountState.accounts.filter(
+    (a) => a.uid !== f.uid && !coEnrol.skip.includes(a.uid) && !!a.cookie
+  )
+  if (!partners.length) return
+  spreadDone.add(tk)
+  try {
+    await coEnrolActivity(
+      f.acid,
+      partners.map((p) => p.uid)
+    )
+  } catch {
+    /* 帮别人失败不该影响自己的结果 */
+  }
+}
+
 async function tryEnrol(f: Favorite) {
   const key = jobKey(f)
   if (inFlight.has(key)) return
@@ -195,6 +225,7 @@ async function tryEnrol(f: Favorite) {
 
     if (r.ok) {
       setResult(f.acid, { at: Date.now(), ok: true, msg: r.status, attempts, kind: 'enrol' }, f.uid)
+      spreadCoEnrol(f)
       await cancelNativeSchedule(f.acid, f.uid)
       return
     }
@@ -203,6 +234,7 @@ async function tryEnrol(f: Favorite) {
     if (verdict === 'ok') {
       // 服务端说"已报名"，对用户来说就是报上了
       setResult(f.acid, { at: Date.now(), ok: true, msg: r.status, attempts, kind: 'enrol' }, f.uid)
+      spreadCoEnrol(f)
       await cancelNativeSchedule(f.acid, f.uid)
       return
     }

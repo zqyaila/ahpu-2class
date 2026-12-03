@@ -178,7 +178,7 @@ function logout() {
     </div>
 
     <button class="logout" @click="logout">退出当前账号</button>
-    <p class="ver">二课助手 v3.16.1 · 数据来自学校系统，仅供个人查询</p>
+    <p class="ver">二课助手 v3.17.0 · 数据来自学校系统，仅供个人查询</p>
   </div>
 </template>
 

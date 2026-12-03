@@ -12,6 +12,16 @@ import type { SignCode } from '@/store/signcode'
 import { recordMyActivity, wuyuOf } from '@/store/myActivity'
 import { scheduleReminderDetailed, cancelReminder } from '@/notify'
 import { isFavorite, toggleFavorite, getFavorite, refreshSnapshot } from '@/store/favorite'
+import {
+  coEnrol,
+  partnerAccounts,
+  activePartners,
+  setCoEnrol,
+  togglePartner,
+  isPartnerOn,
+  coEnrolActivity,
+  summarizeCoResults
+} from '@/store/coEnrol'
 import { scheduleNative, cancelNativeSchedule, canScheduleExact, NATIVE } from '@/autoEnrol'
 import { maybePromptKeepAlive } from '@/keepalive'
 import { renderQr } from '@/qr'
@@ -310,22 +320,35 @@ async function load() {
   }
 }
 
-function showToast(s: string) {
+let toastTimer: any = 0
+function showToast(s: string, ms = 2200) {
   toast.value = s
-  setTimeout(() => (toast.value = ''), 2200)
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => (toast.value = ''), ms)
 }
 
 async function doEnrol() {
   if (enrolling.value) return
   enrolling.value = true
+  // 点下去那一刻就定下带谁：中途切账号、改勾选都不影响这一次
+  const partners = activePartners.value.slice()
   try {
     const r = await enrol(acid)
-    if (r.ok) {
-      showToast(r.status === '报名成功' ? '报名成功' : r.status)
-      await load()
-    } else {
+    if (!r.ok) {
       showToast(r.status)
+      return
     }
+    await load()
+
+    if (!partners.length) {
+      showToast(r.status === '报名成功' ? '报名成功' : r.status)
+      return
+    }
+
+    showToast(`你已报名，正在为另外 ${partners.length} 个账号提交…`, 3000)
+    const res = await coEnrolActivity(acid, partners.map((p) => p.uid))
+    // 3 秒起步，人多的时候看得完
+    showToast(`报名成功 · ${summarizeCoResults(res)}`, 4200)
   } catch (e: any) {
     showToast(e?.message || '报名失败，请稍后重试')
   } finally {
@@ -333,10 +356,15 @@ async function doEnrol() {
   }
 }
 
+function onSwitch(e: Event) {
+  setCoEnrol((e.target as HTMLInputElement).checked)
+}
+
 function confirmEnrol() {
   if (!canEnrolNow.value) return
-  // 简单二次确认
-  if (window.confirm(`确认报名「${ac.value.NAME}」？`)) doEnrol()
+  const n = activePartners.value.length
+  const extra = n ? `\n同时会用另 ${n} 个账号（${activePartners.value.map((a) => a.name || '未命名').join('、')}）一起报名。` : ''
+  if (window.confirm(`确认报名「${ac.value.NAME}」？${extra}`)) doEnrol()
 }
 
 /* ---------- 取消报名 ---------- */
@@ -573,6 +601,37 @@ onMounted(load)
           <p class="body-text">{{ ac.BODY }}</p>
         </section>
 
+        <section class="block co" v-if="!seemsEnrolled && partnerAccounts.length">
+          <div class="co-hd">
+            <div>
+              <h2>共同报名</h2>
+              <p class="co-sub">点「报名」时，把勾上的账号一起报上（各用自己的登录态）</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" :checked="coEnrol.on" @change="onSwitch" />
+              <span class="slider" />
+            </label>
+          </div>
+
+          <div class="co-list" :class="{ dim: !coEnrol.on }">
+            <button
+              v-for="a in partnerAccounts"
+              :key="a.id"
+              class="co-a"
+              :class="{ on: coEnrol.on && isPartnerOn(a.uid) }"
+              :disabled="!coEnrol.on"
+              @click="togglePartner(a.uid)"
+            >
+              <span class="co-ava">
+                <img v-if="a.avatar" :src="a.avatar" alt="" />
+                <i v-else>{{ (a.name || '同').slice(-1) }}</i>
+                <b class="co-ck">✓</b>
+              </span>
+              <span class="co-n">{{ a.name || '未命名' }}</span>
+            </button>
+          </div>
+        </section>
+
         <section class="block" v-if="detail.member && detail.member.length">
           <button class="fold" @click="showMembers = !showMembers">
             <h2>报名名单 · {{ detail.member.length }} 人</h2>
@@ -594,6 +653,9 @@ onMounted(load)
         <div class="ab-info">
           <span class="ab-k">{{ seemsEnrolled ? '我的状态' : '报名' }}</span>
           <span class="ab-v">{{ seemsEnrolled ? buttonText : quotaText }}</span>
+          <span v-if="!seemsEnrolled && activePartners.length" class="ab-co">
+            同报 {{ activePartners.length }} 人
+          </span>
         </div>
 
         <button
@@ -1082,6 +1144,162 @@ onMounted(load)
   font-weight: 700;
 }
 
+.co-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.co-hd h2 {
+  margin: 0;
+}
+
+.co-sub {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--md-on-surface-3);
+}
+
+/* 开关（与设置页同一套观感） */
+.switch {
+  position: relative;
+  width: 46px;
+  height: 27px;
+  flex: none;
+  margin-top: 2px;
+}
+
+.switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.slider {
+  position: absolute;
+  inset: 0;
+  background: var(--md-surface-3);
+  border-radius: var(--radius-full);
+  transition: 0.2s;
+  cursor: pointer;
+}
+
+.slider::before {
+  content: '';
+  position: absolute;
+  width: 21px;
+  height: 21px;
+  left: 3px;
+  top: 3px;
+  background: #fff;
+  border-radius: 50%;
+  transition: 0.2s;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+
+.switch input:checked + .slider {
+  background: var(--md-primary);
+}
+
+.switch input:checked + .slider::before {
+  transform: translateX(19px);
+}
+
+.co-list {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  margin-top: 12px;
+  padding-bottom: 2px;
+}
+
+.co-list.dim {
+  opacity: 0.45;
+}
+
+.co-a {
+  flex: none;
+  width: 56px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  padding: 0;
+}
+
+.co-ava {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-full);
+  background: var(--md-surface-2);
+  color: var(--md-on-surface-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 15px;
+  border: 2px solid transparent;
+  transition: 0.18s;
+}
+
+.co-ava img {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-full);
+  object-fit: cover;
+  display: block;
+}
+
+.co-ava i {
+  font-style: normal;
+}
+
+/* 勾上的账号：主色描边 + 右下角对勾 */
+.co-a.on .co-ava {
+  border-color: var(--md-primary);
+}
+
+.co-ck {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-full);
+  background: var(--md-surface-3);
+  color: var(--md-surface);
+  border: 1.5px solid var(--md-surface);
+  font-size: 9px;
+  font-style: normal;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: 0.18s;
+}
+
+.co-a.on .co-ck {
+  background: var(--md-primary);
+  color: #fff;
+}
+
+.co-n {
+  font-size: 10.5px;
+  max-width: 56px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--md-on-surface-2);
+}
+
+.co-a.on .co-n {
+  color: var(--md-on-surface);
+  font-weight: 700;
+}
+
 .body-text {
   margin: 0;
   font-size: 13px;
@@ -1180,6 +1398,13 @@ onMounted(load)
 .ab-v {
   font-size: 13px;
   font-weight: 700;
+}
+
+/* 底栏提示这次会顺带报几个人，不用翻上去看卡片 */
+.ab-co {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--md-primary);
 }
 
 .ab-btn {
