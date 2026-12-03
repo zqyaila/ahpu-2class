@@ -332,25 +332,51 @@ async function doEnrol() {
   enrolling.value = true
   // 点下去那一刻就定下带谁：中途切账号、改勾选都不影响这一次
   const partners = activePartners.value.slice()
+  const uids = partners.map((p) => p.uid)
+
   try {
-    const r = await enrol(acid)
-    if (!r.ok) {
-      showToast(r.status)
-      return
-    }
+    // 关键：所有账号同时发，不排队。
+    // 谁先报上无所谓，晚发的那个只会更晚拿到名额。
+    const [selfRes, others] = await Promise.all([
+      // 自己失败时抛出 SessionExpiredError 之类，这里先接住，别让整体 rejected
+      enrol(acid).then(
+        (r) => ({ ok: true as const, r }),
+        (e) => ({ ok: false as const, e })
+      ),
+      uids.length ? coEnrolActivity(acid, uids) : Promise.resolve([])
+    ])
+
+    // 自己成功了就要刷新页面状态；别人成功不影响本页显示，刷新也无害
     await load()
 
-    if (!partners.length) {
-      showToast(r.status === '报名成功' ? '报名成功' : r.status)
+    const selfMsg = selfRes.ok
+      ? selfRes.r.ok
+        ? selfRes.r.status === '报名成功'
+          ? '报名成功'
+          : selfRes.r.status
+        : selfRes.r.status
+      : selfRes.e?.message || '报名失败，请稍后重试'
+
+    const selfOk = selfRes.ok && selfRes.r.ok
+    const othersOk = others.filter((o) => o.ok).length
+
+    if (!uids.length) {
+      showToast(selfMsg)
       return
     }
 
-    showToast(`你已报名，正在为另外 ${partners.length} 个账号提交…`, 3000)
-    const res = await coEnrolActivity(acid, partners.map((p) => p.uid))
-    // 3 秒起步，人多的时候看得完
-    showToast(`报名成功 · ${summarizeCoResults(res)}`, 4200)
-  } catch (e: any) {
-    showToast(e?.message || '报名失败，请稍后重试')
+    // 自己没报上但别人报上了，也要说清楚，不然用户以为全失败了
+    if (!selfOk) {
+      showToast(
+        othersOk
+          ? `${selfMsg}；不过${summarizeCoResults(others)}`
+          : `${selfMsg}；${summarizeCoResults(others)}`,
+        4400
+      )
+      return
+    }
+
+    showToast(`${selfMsg} · ${summarizeCoResults(others)}`, 4200)
   } finally {
     enrolling.value = false
   }
@@ -363,7 +389,9 @@ function onSwitch(e: Event) {
 function confirmEnrol() {
   if (!canEnrolNow.value) return
   const n = activePartners.value.length
-  const extra = n ? `\n同时会用另 ${n} 个账号（${activePartners.value.map((a) => a.name || '未命名').join('、')}）一起报名。` : ''
+  const extra = n
+    ? `\n会和另 ${n} 个账号（${activePartners.value.map((a) => a.name || '未命名').join('、')}）同时提交。`
+    : ''
   if (window.confirm(`确认报名「${ac.value.NAME}」？${extra}`)) doEnrol()
 }
 
@@ -605,7 +633,7 @@ onMounted(load)
           <div class="co-hd">
             <div>
               <h2>共同报名</h2>
-              <p class="co-sub">点「报名」时，把勾上的账号一起报上（各用自己的登录态）</p>
+              <p class="co-sub">点「报名」时，和勾上的账号同时提交（各用自己的登录态）</p>
             </div>
             <label class="switch">
               <input type="checkbox" :checked="coEnrol.on" @change="onSwitch" />
