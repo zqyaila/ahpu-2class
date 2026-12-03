@@ -1,3 +1,10 @@
+/**
+ * 活动提醒 —— 按账号各存一份。
+ * 提醒是"我要抢的活动"，帮朋友抢时提醒应该挂在他名下，切换过去才看得到。
+ */
+import { readScoped, writeScoped } from './ns'
+import { accountState } from './account'
+
 export interface Reminder {
   acid: string
   name: string
@@ -13,36 +20,37 @@ export interface Reminder {
 
 const KEY = 'erke.reminders.v1'
 
-function readAll(): Record<string, Reminder> {
+function readAll(uid?: string): Record<string, Reminder> {
+  const id = uid ?? accountState.currentId
   try {
-    return JSON.parse(localStorage.getItem(KEY) || '{}') || {}
+    return JSON.parse(readScoped(KEY, id) || '{}') || {}
   } catch {
     return {}
   }
 }
 
-function writeAll(map: Record<string, Reminder>) {
-  localStorage.setItem(KEY, JSON.stringify(map))
+function writeAll(map: Record<string, Reminder>, uid?: string) {
+  writeScoped(KEY, JSON.stringify(map), uid)
 }
 
-export function getReminder(acid: string): Reminder | null {
-  return readAll()[acid] || null
+export function getReminder(acid: string, uid?: string): Reminder | null {
+  return readAll(uid)[acid] || null
 }
 
-export function saveReminder(acid: string, r: Omit<Reminder, 'createdAt'> | null) {
-  const all = readAll()
+export function saveReminder(acid: string, r: Omit<Reminder, 'createdAt'> | null, uid?: string) {
+  const all = readAll(uid)
   if (!r) {
     delete all[acid]
   } else {
     all[acid] = { ...r, createdAt: Date.now() }
   }
-  writeAll(all)
+  writeAll(all, uid)
 }
 
-export function allReminders(): Reminder[] {
-  return Object.values(readAll()).sort((a, b) => b.createdAt - a.createdAt)
+export function allReminders(uid?: string): Reminder[] {
+  return Object.values(readAll(uid)).sort((a, b) => b.createdAt - a.createdAt)
 }
 
-export function removeReminder(acid: string) {
-  saveReminder(acid, null)
+export function removeReminder(acid: string, uid?: string) {
+  saveReminder(acid, null, uid)
 }

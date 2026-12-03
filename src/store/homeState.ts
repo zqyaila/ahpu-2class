@@ -13,6 +13,13 @@ export type TabKey = 0 | 1 | 2 | 3 | 5 | 'fav' | 'soon'
 
 export const activeType = ref<TabKey>(3)
 
+/**
+ * 当前缓存属于哪个账号。
+ * 列表缓存放模块级是为了从详情页返回不用重新拉，但账号一换就必须作废——
+ * 否则帮朋友切过去，看到的是上一个人的「我的关注」。
+ */
+export const cacheOwner = ref('')
+
 /** 服务端分页列表缓存，按 type 分桶 */
 export const lists = reactive<Record<number, Activity[]>>({ 3: [], 0: [], 5: [] })
 export const pages = reactive<Record<number, number>>({ 3: 0, 0: 0, 5: 0 })

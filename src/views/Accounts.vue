@@ -2,6 +2,8 @@
 import { useRouter } from 'vue-router'
 import { goBack } from '@/nav'
 import { accountState, currentAccount, switchAccount, removeAccount } from '@/store/account'
+import { allFavorites } from '@/store/favorite'
+import { cancelNativeSchedule } from '@/autoEnrol'
 
 const router = useRouter()
 
@@ -16,7 +18,16 @@ function choose(id: string) {
 }
 
 function del(id: string, name?: string) {
-  if (!confirm(`删除账号「${name || '未命名'}」？本地登录信息会被清除。`)) return
+  if (
+    !confirm(
+      `删除账号「${name || '未命名'}」？\n本地登录信息、收藏、筛选设置都会一起清除，` +
+        `该账号排着的自动报名也会撤掉。`
+    )
+  ) {
+    return
+  }
+  // 先把这个人排着的后台报名全部撤销，别删了账号还在拿旧会话替人抢
+  for (const f of allFavorites(id)) cancelNativeSchedule(f.acid, id)
   removeAccount(id)
   if (!accountState.accounts.length) router.replace('/login')
 }
@@ -73,7 +84,8 @@ function fmt(ts: number) {
       <button class="btn add" @click="add">+ 添加账号</button>
 
       <p class="tip">
-        切换账号后，筛选设置与提醒为全局共用；登录信息按账号分别保存。
+        每个账号的收藏、筛选条件、提醒和自动报名都是独立的，切换后互不影响；
+        已经排好的后台报名任务会继续按各自的账号跑，不用停留在那个账号上。
       </p>
     </div>
   </div>

@@ -27,12 +27,17 @@ import java.util.Map;
  * 而用户往往在开抢那一刻根本没看手机。这里把时刻交给 AlarmManager，
  * 到点由 AutoEnrolReceiver 在后台直接发请求，不依赖 App 是否在前台。
  *
- * 每个活动最多排四个闹钟：
- *   slot 0  开抢 +0.8s   首次提交（之后在 Receiver 里按 300ms/1s 的节奏继续重试，
- *                        服务器繁忙、超时这类都算"还没结束"）
+ * 多账号：任务以 uid+acid 为键（`job_<uid>@<acid>`）。
+ * 同一个活动、两个账号同时抢时必须各存一份，否则后一个会把前一个覆盖掉；
+ * PendingIntent 的 requestCode 也按这个键算，不然两个闹钟会互相顶掉。
+ *
+ * 每个活动最多排六个闹钟：
+ *   slot 0  开抢 +0.8s   首次提交（之后在 Receiver 里按 300ms/1s 的节奏继续重试）
  *   slot 1  开抢 +21s    兼容旧任务：补发点。新任务由 Receiver 自己链式重排
- *   slot 2  开抢 -3min   会话续期探测，过期就提前通知用户
- *   slot 3  开抢 -60min  更早的一次探测（App 在前台时前端会真的静默重登一次）
+ *   slot 2  开抢 -3min   会话探活，过期就提前通知用户
+ *   slot 3  开抢 -60min  更早的一次探活
+ *   slot 4  开抢 -30min
+ *   slot 5  开抢 -10min
  *
  * 存储用 SharedPreferences 而不是传 Intent extra：
  * 闹钟触发时进程可能是冷的，额外的序列化数据不如落地存储可靠。
@@ -49,7 +54,7 @@ public class AutoEnrolPlugin extends Plugin {
     static final int SLOT_FIRST = 0;
     static final int SLOT_RETRY = 1;
     static final int SLOT_WARM = 2;
-    /** 开抢前 1 小时的提前探测（后台只能探活，前台会顺手静默重登） */
+    /** 开抢前 1 小时的提前探测（后台只能探活，前台由用户手动刷新） */
     static final int SLOT_PREWARM = 3;
     /** -30 分钟、-10 分钟各再探一次：学校会话空闲 30 分钟就废，多探几次才能保证开抢时是活的 */
     static final int SLOT_WARM_EARLY = 4;
@@ -70,8 +75,10 @@ public class AutoEnrolPlugin extends Plugin {
         String uid = call.getString("uid");
         String cookie = call.getString("cookie");
         String name = call.getString("name", "");
+        String account = call.getString("account", "");
 
-        if (acid == null || acid.isEmpty() || atD == null || uid == null || cookie == null) {
+        if (acid == null || acid.isEmpty() || atD == null || uid == null || uid.isEmpty()
+            || cookie == null || cookie.isEmpty()) {
             call.reject("缺少参数");
             return;
         }
@@ -80,51 +87,104 @@ public class AutoEnrolPlugin extends Plugin {
         long warmAt = warmD == null ? 0 : warmD.longValue();
         long prewarmAt = prewarmD == null ? 0 : prewarmD.longValue();
         Context ctx = getContext();
+        String key = jobKey(uid, acid);
 
         try {
             JSONObject job = new JSONObject();
             job.put("acid", acid);
+            job.put("uid", uid);
             job.put("at", at);
             job.put("warmAt", warmAt);
             job.put("prewarmAt", prewarmAt);
-            job.put("uid", uid);
             job.put("cookie", cookie);
             job.put("name", name == null ? "" : name);
+            job.put("account", account == null ? "" : account);
             job.put("attempts", 0);
             job.put("bursts", 0);
-            prefs(ctx).edit().putString(JOB_PREFIX + acid, job.toString()).apply();
+            prefs(ctx).edit().putString(key, job.toString()).apply();
         } catch (Exception e) {
             call.reject("保存失败: " + e.getMessage());
             return;
         }
 
-        scheduleAll(ctx, acid, at, warmAt, prewarmAt);
+        scheduleAll(ctx, key, at, warmAt, prewarmAt);
+
+        // 清理旧版本（键就是纯 acid）留下的任务：否则同一活动会被两份任务各打一遍
+        try {
+            cleanupLegacy(ctx, acid, key);
+        } catch (Exception ignored) {
+            // 清理失败不影响新任务
+        }
         call.resolve();
     }
 
+    /** 旧版本的存储键是 job_&lt;acid&gt;，requestCode 也按 acid 算 */
+    private static void cleanupLegacy(Context ctx, String acid, String newKey) {
+        String legacyKey = JOB_PREFIX + acid;
+        if (legacyKey.equals(newKey)) return;
+        SharedPreferences sp = prefs(ctx);
+        if (!sp.contains(legacyKey)) return;
+        sp.edit().remove(legacyKey).apply();
+        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) return;
+        for (int slot = 0; slot <= SLOT_MAX; slot++) {
+            Intent i = new Intent(ctx, AutoEnrolReceiver.class);
+            i.setAction(slot >= SLOT_WARM ? ACTION_WARM : ACTION_RUN);
+            i.putExtra("acid", acid);
+            i.putExtra("slot", slot);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+            am.cancel(PendingIntent.getBroadcast(ctx, acid.hashCode() * 10 + slot, i, flags));
+        }
+    }
+
+    /**
+     * 取消某个账号的某个活动。
+     * uid 可以不带：不带时按 acid 把所有账号的这条任务都清掉（界面上的"移除"就是这个语义）。
+     */
     @PluginMethod
     public void cancel(PluginCall call) {
         String acid = call.getString("acid");
+        String uid = call.getString("uid", "");
         if (acid == null || acid.isEmpty()) {
             call.reject("缺少 acid");
             return;
         }
         Context ctx = getContext();
-        prefs(ctx).edit().remove(JOB_PREFIX + acid).apply();
+        SharedPreferences sp = prefs(ctx);
         AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-        if (am != null) {
-            for (int slot = 0; slot <= SLOT_MAX; slot++) {
-                am.cancel(pendingIntent(ctx, acid, slot));
+
+        // getAll 是快照，边遍历边删是安全的
+        for (Map.Entry<String, ?> e : sp.getAll().entrySet()) {
+            String k = e.getKey();
+            String suffix;
+            if (k.startsWith(JOB_PREFIX)) suffix = k.substring(JOB_PREFIX.length());
+            else if (k.startsWith(RESULT_PREFIX)) suffix = k.substring(RESULT_PREFIX.length());
+            else continue;
+            // 新键是 uid@acid，旧键就是 acid
+            String jobAcid = suffix.contains("@") ? suffix.substring(suffix.indexOf('@') + 1) : suffix;
+            if (!acid.equals(jobAcid)) continue;
+            if (uid != null && !uid.isEmpty() && suffix.contains("@")
+                && !suffix.startsWith(uid + "@")) {
+                continue;
+            }
+            sp.edit().remove(k).apply();
+            if (am != null) {
+                // requestCode 是按完整任务键算的，这里必须用同一个键去撤销
+                String fullKey = JOB_PREFIX + suffix;
+                for (int slot = 0; slot <= SLOT_MAX; slot++) {
+                    am.cancel(pendingIntent(ctx, fullKey, slot));
+                }
             }
         }
         call.resolve();
     }
 
     /**
-     * 静默重登之后换掉所有待办任务里的凭据。
+     * 静默重登之后换掉该账号所有待办任务里的凭据。
      *
      * 排闹钟时把 cookie 一起存进了 prefs，服务端会话换了之后旧凭据就废了。
-     * 不同步的话会出现「前台刚自动续上登录、到点后台报名却用旧会话失败」。
+     * 只改这个 uid 的任务——别的账号的会话是别人自己的，绝不能被覆盖。
      */
     @PluginMethod
     public void updateCookie(PluginCall call) {
@@ -137,13 +197,12 @@ public class AutoEnrolPlugin extends Plugin {
         SharedPreferences sp = prefs(getContext());
         SharedPreferences.Editor ed = sp.edit();
         int n = 0;
-        // getAll 返回的是快照，边遍历边写不会并发修改
         for (Map.Entry<String, ?> e : sp.getAll().entrySet()) {
             if (!e.getKey().startsWith(JOB_PREFIX)) continue;
             try {
                 JSONObject job = new JSONObject(String.valueOf(e.getValue()));
+                if (!uid.equals(job.optString("uid"))) continue;
                 job.put("cookie", cookie);
-                job.put("uid", uid);
                 ed.putString(e.getKey(), job.toString());
                 n++;
             } catch (Exception ignored) {
@@ -215,27 +274,45 @@ public class AutoEnrolPlugin extends Plugin {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    static PendingIntent pendingIntent(Context ctx, String acid, int slot) {
+    /** 任务键：同一活动不同账号互不覆盖 */
+    static String jobKey(String uid, String acid) {
+        return JOB_PREFIX + uid + "@" + acid;
+    }
+
+    static String resultKey(String uid, String acid) {
+        return RESULT_PREFIX + uid + "@" + acid;
+    }
+
+    /** 从任务键里拆出 acid（uid@acid 或旧的纯 acid） */
+    static String acidOfKey(String key) {
+        String s = key.startsWith(JOB_PREFIX) || key.startsWith(RESULT_PREFIX)
+            ? key.substring(key.indexOf('_') + 1) : key;
+        int at = s.indexOf('@');
+        return at >= 0 ? s.substring(at + 1) : s;
+    }
+
+    static PendingIntent pendingIntent(Context ctx, String key, int slot) {
         Intent i = new Intent(ctx, AutoEnrolReceiver.class);
         boolean warmSlot = slot >= SLOT_WARM;
         i.setAction(warmSlot ? ACTION_WARM : ACTION_RUN);
-        i.putExtra("acid", acid);
+        i.putExtra("key", key);
+        i.putExtra("acid", acidOfKey(key));
         i.putExtra("slot", slot);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
-        // 每个活动、每个时刻独立的 requestCode，否则不同闹钟会互相覆盖
-        return PendingIntent.getBroadcast(ctx, acid.hashCode() * 10 + slot, i, flags);
+        // 每个账号×活动、每个时刻独立 requestCode，否则不同闹钟会互相覆盖
+        return PendingIntent.getBroadcast(ctx, key.hashCode() * 10 + slot, i, flags);
     }
 
     /**
      * 报名闹钟 + 四个探活点（-60、-30、-10、-3 分钟）。
-     * 探活点按开抢时间推算而不是用调用方传的 prewarmAt：前端只在"离得还远"时传，
+     * 探活点按开抢时间推算：前端只在"离得还远"时传 warmAt，
      * 而这里每个点都必须排上——学校会话空闲 30 分钟就作废，多探几次才能保证开抢那一刻是活的。
      */
-    static void scheduleAll(Context ctx, String acid, long start, long warmAt, long prewarmAt) {
+    static void scheduleAll(Context ctx, String key, long start, long warmAt, long prewarmAt) {
         long now = System.currentTimeMillis();
-        alarmAt(ctx, acid, SLOT_FIRST, start + OFFSET_FIRST);
-        alarmAt(ctx, acid, SLOT_RETRY, start + OFFSET_RETRY);
+        alarmAt(ctx, key, SLOT_FIRST, start + OFFSET_FIRST);
+        alarmAt(ctx, key, SLOT_RETRY, start + OFFSET_RETRY);
 
         long[] probeAts = {
             start - 60 * 60 * 1000L,
@@ -245,15 +322,15 @@ public class AutoEnrolPlugin extends Plugin {
         };
         int[] slots = {SLOT_PREWARM, SLOT_WARM_EARLY, SLOT_WARM_MID, SLOT_WARM};
         for (int i = 0; i < slots.length; i++) {
-            if (probeAts[i] > now + 3000) alarmAt(ctx, acid, slots[i], probeAts[i]);
+            if (probeAts[i] > now + 3000) alarmAt(ctx, key, slots[i], probeAts[i]);
         }
     }
 
-    static void alarmAt(Context ctx, String acid, int slot, long at) {
+    static void alarmAt(Context ctx, String key, int slot, long at) {
         AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
         if (am == null) return;
         if (at <= System.currentTimeMillis() - 60_000) return; // 太旧的时刻不必再排
-        PendingIntent pi = pendingIntent(ctx, acid, slot);
+        PendingIntent pi = pendingIntent(ctx, key, slot);
 
         boolean exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms();
         if (exact) {
@@ -264,8 +341,8 @@ public class AutoEnrolPlugin extends Plugin {
         }
     }
 
-    /** 开机后按存储里的任务重新排一遍（四个 slot 一起） */
-    static void reschedule(Context ctx, String acid, long start, long warmAt, long prewarmAt) {
-        scheduleAll(ctx, acid, start, warmAt, prewarmAt);
+    /** 开机后按存储里的任务重新排一遍（六个 slot 一起） */
+    static void reschedule(Context ctx, String key, long start, long warmAt, long prewarmAt) {
+        scheduleAll(ctx, key, start, warmAt, prewarmAt);
     }
 }

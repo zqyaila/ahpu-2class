@@ -3,6 +3,8 @@ import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { getUserDetail, getMem, getGradeList, getMyPendingEval } from '@/api'
 import { currentAccount, accountState, switchAccount } from '@/store/account'
+import { allFavorites } from '@/store/favorite'
+import { cancelNativeSchedule } from '@/autoEnrol'
 import { allReminders } from '@/store/reminder'
 import { settings } from '@/store/settings'
 
@@ -71,10 +73,14 @@ function go(p: string) {
 }
 
 function logout() {
-  if (confirm('退出后需要重新登录，确定吗？')) {
-    localStorage.removeItem('erke.current.v1')
-    location.reload()
+  if (!confirm('退出后需要重新登录，确定吗？')) return
+  const acc = currentAccount.value
+  // 账号本身留着（收藏、设置都不动），只把登录态和它排着的后台报名停掉
+  if (acc) {
+    for (const f of allFavorites(acc.id)) cancelNativeSchedule(f.acid, acc.id)
   }
+  localStorage.removeItem('erke.current.v1')
+  location.reload()
 }
 </script>
 
@@ -172,7 +178,7 @@ function logout() {
     </div>
 
     <button class="logout" @click="logout">退出当前账号</button>
-    <p class="ver">二课助手 v3.15.0 · 数据来自学校系统，仅供个人查询</p>
+    <p class="ver">二课助手 v3.16.0 · 数据来自学校系统，仅供个人查询</p>
   </div>
 </template>
 

@@ -56,9 +56,17 @@ export interface EnrolResult {
   raw: any
 }
 
-export async function enrol(acid: string, cy: string[] = []): Promise<EnrolResult> {
+/** 以某个账号的身份发请求（多账号自动报名用） */
+export interface Actor {
+  uid: string
+  cookie: string
+}
+
+export async function enrol(acid: string, cy: string[] = [], actor?: Actor): Promise<EnrolResult> {
+  const uid = actor?.uid || currentUid.value
+  const cookie = actor?.cookie || currentCookie.value
   const form: Record<string, string> = {
-    userno: currentUid.value,
+    userno: uid,
     relativeID: acid
   }
   if (cy.length) {
@@ -68,7 +76,8 @@ export async function enrol(acid: string, cy: string[] = []): Promise<EnrolResul
   const resp = await req<ApiResp<string>>('/wxController/forEnrolAc', {
     method: 'POST',
     form,
-    cookie: currentCookie.value
+    cookie,
+    uid
   })
   if (resp.code !== 200) {
     return { ok: false, status: resp.msg || '报名失败', code: resp.code, raw: resp }

@@ -2,10 +2,16 @@
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import ActivityCard from '@/components/ActivityCard.vue'
+import AccountSheet from '@/components/AccountSheet.vue'
 import { getActivities, filterActivities, parseTime, relativeFromNow, type ListType } from '@/api'
 import type { Activity } from '@/api/types'
 import { settings } from '@/store/settings'
-import { currentAccount, setAccountProfile } from '@/store/account'
+import {
+  currentAccount,
+  setAccountProfile,
+  accountState,
+  onAccountSwitch
+} from '@/store/account'
 import { rememberOrgNames, inferCollege } from '@/data/colleges'
 import { getUserDetail, activitySignInOut, signContentExpireAt } from '@/api'
 import { saveSignCode } from '@/store/signcode'
@@ -23,6 +29,7 @@ import {
   states,
   ignoreFilter,
   savedScroll,
+  cacheOwner,
   type TabKey
 } from '@/store/homeState'
 import {
@@ -47,6 +54,9 @@ import { Capacitor, registerPlugin } from '@capacitor/core'
 
 /** 原生扫码插件（zxing-android-embedded 封装） */
 const QrScan = registerPlugin<any>('QrScan')
+
+/** 账号快捷切换面板 */
+const sheetOpen = ref(false)
 
 const router = useRouter()
 
@@ -241,6 +251,56 @@ function refresh() {
   else favTick.value++
 }
 
+/** 老账号可能还没识别学院（旧版本只存了单数 college），进首页时补一次 */
+function ensureCollege() {
+  const acc = currentAccount.value
+  if (!acc || acc.colleges?.length || acc.college) return
+  getUserDetail()
+    .then((u) => {
+      if (u?.zy) {
+        const c = inferCollege(u.zy)
+        setAccountProfile(acc.uid, { major: u.zy, colleges: c ? [c] : [] })
+      }
+    })
+    .catch(() => {})
+}
+
+/**
+ * 缓存作废：账号换了之后，列表缓存（尤其是「我的关注」）、即将报名、
+ * 临时忽略筛选都属于上一个人，全部清掉，回到「可报名」重新拉。
+ */
+function syncAccountCache() {
+  const uid = accountState.currentId
+  if (cacheOwner.value === uid) return
+  cacheOwner.value = uid
+  for (const k of [0, 3, 5]) {
+    lists[k] = []
+    pages[k] = 0
+    states[k] = 'idle'
+  }
+  soonList.value = []
+  ignoreFilter.value = false
+  savedScroll.value = 0
+  activeType.value = 3
+}
+
+let pageAlive = false
+
+/** 切账号之后：收藏、筛选、我的关注都按新账号重算 */
+function onAccountSwitched() {
+  favTick.value++
+  relogin.value = 'idle'
+  soonList.value = []
+  syncAccountCache()
+  ensureCollege()
+  if (!pageAlive) return
+  const t = activeType.value
+  if (isRemote(t)) load(t, true)
+  else if (t === 'soon') scanSoon({ reset: true })
+}
+
+const offAccountSwitch = onAccountSwitch(() => onAccountSwitched())
+
 /* ---------- 收藏 / 自动报名 ---------- */
 function openFav(f: Favorite) {
   router.push(`/detail/${f.acid}`)
@@ -257,7 +317,7 @@ const reloginTip = computed(() => {
     case 'ok':
       return '登录已刷新，开抢时用的就是这张新会话'
     case 'fail':
-      return '认证中心也没会话了，需要重新登录一次才抢得了'
+      return '认证中心里不是这个账号的会话了，需要重新登录一次（可能要输密码）'
     default:
       return '学校会话放久了会失效，抢课前点一下换成新鲜的'
   }
@@ -322,11 +382,11 @@ async function armAutoEnrol(f: Favorite) {
 }
 
 async function onAuto(f: Favorite, on: boolean) {
-  setAutoEnrol(f.acid, on)
+  setAutoEnrol(f.acid, on, f.uid)
   favTick.value++
 
   if (!on) {
-    await cancelNativeSchedule(f.acid)
+    await cancelNativeSchedule(f.acid, f.uid)
     return
   }
   await armAutoEnrol(f)
@@ -356,8 +416,9 @@ function openIn(a: Activity): string {
 }
 
 function onRemove(acid: string) {
-  removeFavorite(acid)
-  cancelNativeSchedule(acid)
+  const f = favMap.value.get(acid)
+  removeFavorite(acid, f?.uid)
+  cancelNativeSchedule(acid, f?.uid)
   favTick.value++
 }
 
@@ -434,22 +495,13 @@ async function doScan() {
 }
 
 onMounted(async () => {
+  pageAlive = true
+  syncAccountCache()
   // 先把后台闹钟跑出来的结果合并进来，否则收藏列表还显示"等待报名"
   await syncBackgroundResults()
   favTick.value++
 
-  // 老账号可能还没识别学院（旧版本只存了单数 college），进来补一次
-  const acc = currentAccount.value
-  if (acc && !acc.colleges?.length && !acc.college) {
-    getUserDetail()
-      .then((u) => {
-        if (u?.zy) {
-          const c = inferCollege(u.zy)
-          setAccountProfile(acc.uid, { major: u.zy, colleges: c ? [c] : [] })
-        }
-      })
-      .catch(() => {})
-  }
+  ensureCollege()
 
   // 返回首页时接着上次的栏目走：有缓存就不重新请求，避免列表闪一下
   const first = activeType.value
@@ -488,6 +540,8 @@ onBeforeUnmount(() => {
   savedScroll.value = window.scrollY || document.documentElement.scrollTop || 0
   observer?.disconnect()
   observer = null
+  pageAlive = false
+  offAccountSwitch()
 })
 
 // 从设置页返回时，筛选条件变化会通过 computed 自动生效
@@ -504,9 +558,12 @@ onBeforeUnmount(() => {
         <button class="icon-btn" aria-label="刷新" @click="refresh">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg>
         </button>
-        <button class="avatar" @click="router.push('/mine')">
+        <button class="avatar" aria-label="切换账号" @click="sheetOpen = true">
           <img v-if="currentAccount?.avatar" :src="currentAccount.avatar" alt="" />
           <span v-else>{{ accountLabel() }}</span>
+          <i v-if="accountState.accounts.length > 1" class="acc-dot">
+            {{ accountState.accounts.length }}
+          </i>
         </button>
       </div>
     </header>
@@ -562,7 +619,7 @@ onBeforeUnmount(() => {
     <div v-if="isFavTab && NATIVE" class="login-bar" :class="relogin">
       <span class="lb-dot" />
       <div class="lb-body">
-        <strong>账号登录</strong>
+        <strong>账号登录<em v-if="currentAccount?.name"> · {{ currentAccount.name }}</em></strong>
         <span>{{ reloginTip }}</span>
       </div>
       <button class="lb-btn" :disabled="relogin === 'busy'" @click="onReloginTap">
@@ -671,6 +728,8 @@ onBeforeUnmount(() => {
         <button v-else class="btn btn-ghost btn-sm" @click="load(curRemote)">加载更多</button>
       </div>
     </div>
+
+    <AccountSheet :open="sheetOpen" @close="sheetOpen = false" />
   </div>
 </template>
 
@@ -723,10 +782,10 @@ onBeforeUnmount(() => {
 }
 
 .avatar {
+  position: relative;
   width: 38px;
   height: 38px;
   border-radius: var(--radius-full);
-  overflow: hidden;
   flex: none;
   background: var(--md-surface-2);
   color: var(--md-on-surface-2);
@@ -741,8 +800,29 @@ onBeforeUnmount(() => {
 .avatar img {
   width: 100%;
   height: 100%;
+  border-radius: var(--radius-full);
   object-fit: cover;
   display: block;
+}
+
+/* 多个账号时头像右上角显示账号数，暗示"这里可以切换" */
+.acc-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-full);
+  background: var(--md-primary);
+  color: #fff;
+  border: 1.5px solid var(--md-surface);
+  font-size: 9.5px;
+  font-style: normal;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .seg {
@@ -1000,6 +1080,11 @@ onBeforeUnmount(() => {
 .lb-body strong {
   font-size: 12.5px;
   font-weight: 700;
+}
+
+.lb-body strong em {
+  font-style: normal;
+  color: var(--md-primary);
 }
 
 .lb-body span {

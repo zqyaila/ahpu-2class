@@ -1,5 +1,5 @@
 /**
- * 自动报名。
+ * 自动报名 —— 支持多账号同时抢。
  *
  * 两条路并行，谁先到点谁执行，靠 store 里的 result 去重：
  *   1. App 前台：自适应定时器轮询
@@ -9,23 +9,25 @@
  *   2. App 后台/未打开：原生 AlarmManager 精确闹钟唤醒 Receiver，由原生发同一个请求
  *        （原生侧是同样的节奏：一轮密集爆发 + 链式补发，详见 AutoEnrolReceiver）
  *
+ * 多账号：收藏按账号分别存（favorite.uid），前台轮询会把所有账号的收藏都过一遍，
+ * 每条都用「收藏它的人」自己的 cookie 发请求，互不串号；原生任务以 uid+acid 为键，
+ * 同一个活动两个人都在抢也不会互相覆盖。替别人发请求时如果会话失效，
+ * 不做静默重登（CAS 里那个会话是当前账号的），直接标成"该账号登录已失效"，
+ * 提醒用户切过去点「刷新登录」。
+ *
  * 关于失败：学校服务器在开抢瞬间经常回「服务器繁忙」「系统异常」，这些都必须重试，
  * 不能当成最终失败。只有「名额已满」「报名已结束」「参数不正确」这类才停。
  * 所以结果分了四种 kind（enrol / retry / fatal / warm），界面据此显示"正在重试"还是"失败"。
  *
  * 关于掉登录：学校会话是空闲超时制，收藏后放一夜再抢必然失效。
- * 但自动换会话不能太频繁——短时间内反复换 JSESSIONID 容易被认证中心风控
- * （弹验证码/二次校验），真正换一次会话还得走 WebView，代价不小。
- * 所以这里不再定时静默重登，改成：
- *   - 开抢前 1 小时、3 分钟各由原生探活一次，失效就通知用户手动救场；
- *   - 用户在「我的收藏」里点「刷新登录」时，才真正换一张新会话。
- * 请求层遇到会话失效时仍会就地自愈（那是被动触发，不是定时刷）。
+ * 定时静默重登已被移除（频繁换票会被认证中心风控、还会和多设备互踢），
+ * 改成开抢前由原生只读探活 + 用户在收藏页手动「刷新登录」。
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { enrol } from '@/api'
 import { SessionExpiredError } from '@/api/client'
-import { currentUid, currentCookie } from '@/store/account'
-import { allFavorites, enrolStartOf, setResult } from '@/store/favorite'
+import { accountOf, currentUid } from '@/store/account'
+import { autoEnrolFavorites, enrolStartOf, setResult, type Favorite } from '@/store/favorite'
 
 const AutoEnrol = registerPlugin<any>('AutoEnrol')
 
@@ -38,7 +40,7 @@ const FAST_PHASE_MS = 60_000
 const FAST_MS = 300
 /** 密集阶段之后：每秒一次，直到成功或满员 */
 const SLOW_MS = 1_000
-/** 平时多久扫一次（也决定"开抢前 1 小时预热"的检查频率） */
+/** 平时多久扫一次 */
 const IDLE_MS = 10_000
 /** 距开抢不到 60 秒时也要提到每秒一次，别错过开抢那一刻 */
 const NEAR_WINDOW_MS = 60_000
@@ -68,10 +70,20 @@ const DONE_MSG = /已报名|重复报名|已报过|已在名单/
 
 let timer: ReturnType<typeof setTimeout> | null = null
 let running = false
-/** 正在进行中的活动，防止并发重复提交 */
+/** 正在进行中的报名，键是 uid@acid：同一个活动不同账号要各打各的 */
 const inFlight = new Set<string>()
 /** 每次尝试的序号：请求超时后原来那次才返回时，不能让它覆盖新结果 */
 const seq = new Map<string, number>()
+
+function jobKey(f: { uid: string; acid: string }): string {
+  return `${f.uid}@${f.acid}`
+}
+
+/** 显示用的账号称呼 */
+function whoOf(uid: string): string {
+  const acc = accountOf(uid)
+  return acc?.name || acc?.xh || '该账号'
+}
 
 type Verdict = 'ok' | 'retry' | 'fatal'
 
@@ -114,7 +126,7 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
  * 成功过、已判定终结失败、已经报过名、或超出窗口都跳过。
  * 注意 retry 类型的失败要继续（那正是"服务器繁忙"的情况）。
  */
-function shouldTry(f: any, start: number, now: number): boolean {
+function shouldTry(f: Favorite, start: number, now: number): boolean {
   if (!f.autoEnrol) return false
   if (now < start || now > start + WINDOW_MS) return false
   const r = f.result
@@ -133,8 +145,7 @@ function shouldTry(f: any, start: number, now: number): boolean {
  */
 function nextDelay(now: number): number {
   let delay = IDLE_MS
-  for (const f of allFavorites()) {
-    if (!f.autoEnrol) continue
+  for (const f of autoEnrolFavorites()) {
     const start = enrolStartOf(f)
     if (start === null) continue
     if (now >= start && now <= start + WINDOW_MS) {
@@ -151,14 +162,23 @@ function nextDelay(now: number): number {
   return delay
 }
 
-async function tryEnrol(acid: string) {
-  if (inFlight.has(acid)) return
-  const f = allFavorites().find((x) => x.acid === acid)
-  if (!f) return
+async function tryEnrol(f: Favorite) {
+  const key = jobKey(f)
+  if (inFlight.has(key)) return
 
-  inFlight.add(acid)
-  const my = (seq.get(acid) || 0) + 1
-  seq.set(acid, my)
+  const acc = accountOf(f.uid)
+  if (!acc?.cookie) {
+    setResult(
+      f.acid,
+      { at: Date.now(), ok: false, msg: `${whoOf(f.uid)}的登录信息不在了，需要重新登录`, kind: 'fatal' },
+      f.uid
+    )
+    return
+  }
+
+  inFlight.add(key)
+  const my = (seq.get(key) || 0) + 1
+  seq.set(key, my)
 
   const start = enrolStartOf(f) || 0
   const prev = f.result
@@ -166,71 +186,80 @@ async function tryEnrol(acid: string) {
   const attempts = (sameRound ? prev!.attempts ?? 0 : 0) + 1
 
   try {
-    const r = await withTimeout(enrol(acid), REQ_TIMEOUT_MS)
-    if (seq.get(acid) !== my) return // 有更新的结果了，这次作废
+    // 用收藏者的身份打：cookie 每轮重新取，刷新登录后立刻生效
+    const r = await withTimeout(
+      enrol(f.acid, [], { uid: acc.uid, cookie: acc.cookie }),
+      REQ_TIMEOUT_MS
+    )
+    if (seq.get(key) !== my) return // 有更新的结果了，这次作废
 
     if (r.ok) {
-      setResult(acid, { at: Date.now(), ok: true, msg: r.status, attempts, kind: 'enrol' })
-      await cancelNativeSchedule(acid)
+      setResult(f.acid, { at: Date.now(), ok: true, msg: r.status, attempts, kind: 'enrol' }, f.uid)
+      await cancelNativeSchedule(f.acid, f.uid)
       return
     }
 
     const verdict = classify(r.status, r.code)
     if (verdict === 'ok') {
       // 服务端说"已报名"，对用户来说就是报上了
-      setResult(acid, { at: Date.now(), ok: true, msg: r.status, attempts, kind: 'enrol' })
-      await cancelNativeSchedule(acid)
+      setResult(f.acid, { at: Date.now(), ok: true, msg: r.status, attempts, kind: 'enrol' }, f.uid)
+      await cancelNativeSchedule(f.acid, f.uid)
       return
     }
     if (verdict === 'fatal') {
-      setResult(acid, { at: Date.now(), ok: false, msg: r.status, attempts, kind: 'fatal' })
-      await cancelNativeSchedule(acid)
+      setResult(
+        f.acid,
+        { at: Date.now(), ok: false, msg: r.status, attempts, kind: 'fatal' },
+        f.uid
+      )
+      await cancelNativeSchedule(f.acid, f.uid)
       return
     }
     // 可重试：不写"失败"，否则界面会闪一下失败再变成成功
-    setResult(acid, {
-      at: Date.now(),
-      ok: false,
-      msg: `${r.status}，正在重试…`,
-      attempts,
-      kind: 'retry'
-    })
+    setResult(
+      f.acid,
+      { at: Date.now(), ok: false, msg: `${r.status}，正在重试…`, attempts, kind: 'retry' },
+      f.uid
+    )
   } catch (e: any) {
-    if (seq.get(acid) !== my) return
+    if (seq.get(key) !== my) return
     if (e instanceof SessionExpiredError) {
-      // 请求层已经试过一次静默重登了，到这里说明认证中心的会话也没了
-      setResult(acid, {
-        at: Date.now(),
-        ok: false,
-        msg: '登录已失效，需要手动登录后重报',
-        attempts,
-        kind: 'fatal'
-      })
+      // 当前账号的请求层已经试过一次静默重登；替别人发的请求不会重登
+      const mine = f.uid === currentUid.value
+      setResult(
+        f.acid,
+        {
+          at: Date.now(),
+          ok: false,
+          msg: mine
+            ? '登录已失效，需要手动登录后重报'
+            : `${whoOf(f.uid)}登录已失效，切到该账号点「刷新登录」后才会继续抢`,
+          attempts,
+          kind: 'fatal'
+        },
+        f.uid
+      )
       return
     }
     const msg = e?.name === 'EnrolTimeout' ? '请求超时' : e?.message || '网络异常'
-    setResult(acid, {
-      at: Date.now(),
-      ok: false,
-      msg: `${msg}，正在重试…`,
-      attempts,
-      kind: 'retry'
-    })
+    setResult(
+      f.acid,
+      { at: Date.now(), ok: false, msg: `${msg}，正在重试…`, attempts, kind: 'retry' },
+      f.uid
+    )
   } finally {
-    inFlight.delete(acid)
+    inFlight.delete(key)
   }
 }
 
-/* ---------------- 开抢前：只探活，不换会话 ---------------- */
-
 async function tick() {
   const now = Date.now()
-  const due = allFavorites().filter((f) => {
+  const due = autoEnrolFavorites().filter((f) => {
     const s = enrolStartOf(f)
     return s !== null && shouldTry(f, s, now)
   })
-  // 多个活动同时开抢时并发提交，不要串行排队
-  await Promise.all(due.map((f) => tryEnrol(f.acid)))
+  // 多个账号、多个活动同时开抢时并发提交，不要串行排队
+  await Promise.all(due.map((f) => tryEnrol(f)))
 }
 
 function scheduleNext() {
@@ -264,16 +293,20 @@ export function stopAutoEnrolWatcher() {
 
 /* ---------------- 原生后台闹钟 ---------------- */
 
-/** 把一次开抢排进系统闹钟。没有报名时间或已过时间就取消 */
+/**
+ * 把一次开抢排进系统闹钟。没有报名时间或已过时间就取消。
+ * f 必须带 uid —— 后台到点要用「收藏者本人」的 cookie 发请求。
+ */
 export async function scheduleNative(f: any) {
   if (!NATIVE) return
   const start = enrolStartOf(f)
+  const uid = String(f.uid || '')
   if (!f.autoEnrol || start === null || start + WINDOW_MS <= Date.now()) {
-    await cancelNativeSchedule(f.acid)
+    await cancelNativeSchedule(f.acid, uid)
     return
   }
-  const uid = currentUid.value
-  const cookie = currentCookie.value
+  const acc = accountOf(uid)
+  const cookie = acc?.cookie || ''
   if (!uid || !cookie) return
 
   const now = Date.now()
@@ -285,22 +318,24 @@ export async function scheduleNative(f: any) {
   try {
     await AutoEnrol.schedule({
       acid: f.acid,
+      uid,
       at: start,
       warmAt,
       prewarmAt,
-      uid,
       cookie,
-      name: f.name || ''
+      name: f.name || '',
+      // 通知里带上是谁的活动：两个账号同时在抢时不会看串
+      account: acc?.name || acc?.xh || ''
     })
   } catch {
     // 排闹钟失败不影响前台路径，忽略
   }
 }
 
-export async function cancelNativeSchedule(acid: string) {
+export async function cancelNativeSchedule(acid: string, uid?: string) {
   if (!NATIVE) return
   try {
-    await AutoEnrol.cancel({ acid })
+    await AutoEnrol.cancel({ acid, uid: uid || currentUid.value })
   } catch {
     /* 无闹钟可取消 */
   }
@@ -323,19 +358,26 @@ export async function syncBackgroundResults() {
   for (const it of items) {
     if (!it?.acid) continue
     if (it.kind === 'warm') continue
-    const f = allFavorites().find((x) => x.acid === it.acid)
+    // 老版本原生结果没带 uid，按当前账号处理
+    const uid = String(it.uid || currentUid.value || '')
+    if (!uid) continue
+    const f = autoEnrolFavorites().find((x) => x.acid === it.acid && x.uid === uid)
     if (!f) continue
     // 同一时间点不要被后端的旧结果覆盖掉新结果
     if (f.result && f.result.at >= it.at) continue
     const kind = it.kind === 'retry' ? 'retry' : it.kind === 'fatal' ? 'fatal' : 'enrol'
-    setResult(it.acid, {
-      at: it.at,
-      ok: !!it.ok,
-      msg: it.msg || (it.ok ? '自动报名成功' : '自动报名失败'),
-      background: true,
-      attempts: it.attempts || 1,
-      kind
-    })
+    setResult(
+      it.acid,
+      {
+        at: it.at,
+        ok: !!it.ok,
+        msg: it.msg || (it.ok ? '自动报名成功' : '自动报名失败'),
+        background: true,
+        attempts: it.attempts || 1,
+        kind
+      },
+      uid
+    )
   }
   // 拉取过的结果原生侧会清空，这里不需要额外确认
 }

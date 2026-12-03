@@ -1,3 +1,10 @@
+/**
+ * 「我的活动」本地记录 —— 按账号各存一份。
+ * 记录的这个人参加过什么，切到别人名下当然是别人的记录。
+ */
+import { readScoped, writeScoped } from './ns'
+import { accountState } from './account'
+
 export interface MyAct {
   acid: string
   name: string
@@ -10,24 +17,31 @@ export interface MyAct {
 
 const KEY = 'erke.myacts.v1'
 
-export function allMyActivities(): MyAct[] {
+function key(uid?: string) {
+  return uid ?? accountState.currentId
+}
+
+export function allMyActivities(uid?: string): MyAct[] {
   try {
-    const arr = JSON.parse(localStorage.getItem(KEY) || '[]')
+    const arr = JSON.parse(readScoped(KEY, key(uid)) || '[]')
     return Array.isArray(arr) ? arr : []
   } catch {
     return []
   }
 }
 
-export function recordMyActivity(a: Omit<MyAct, 'at'>) {
-  const arr = allMyActivities().filter((x) => x.acid !== a.acid)
-  arr.unshift({ ...a, at: Date.now() })
-  localStorage.setItem(KEY, JSON.stringify(arr.slice(0, 300)))
+function save(arr: MyAct[], uid?: string) {
+  writeScoped(KEY, JSON.stringify(arr), key(uid))
 }
 
-export function removeMyActivity(acid: string) {
-  const arr = allMyActivities().filter((x) => x.acid !== acid)
-  localStorage.setItem(KEY, JSON.stringify(arr))
+export function recordMyActivity(a: Omit<MyAct, 'at'>, uid?: string) {
+  const arr = allMyActivities(uid).filter((x) => x.acid !== a.acid)
+  arr.unshift({ ...a, at: Date.now() })
+  save(arr.slice(0, 300), uid)
+}
+
+export function removeMyActivity(acid: string, uid?: string) {
+  save(allMyActivities(uid).filter((x) => x.acid !== acid), uid)
 }
 
 /** 五育归类：正德 / 学智 / 壮体 / 乐美 / 勤劳 / 和其他 */
@@ -47,9 +61,9 @@ export interface HdStat {
   xs: number
 }
 
-export function statsByHd(): HdStat[] {
+export function statsByHd(uid?: string): HdStat[] {
   const map: Record<string, HdStat> = {}
-  for (const a of allMyActivities()) {
+  for (const a of allMyActivities(uid)) {
     const k = a.hd || '和'
     if (!map[k]) map[k] = { hd: k, count: 0, xs: 0 }
     map[k].count += 1

@@ -95,8 +95,13 @@ export async function silentRelogin(force = false): Promise<boolean> {
       const cookie = r?.cookie ? String(r.cookie) : ''
       if (!uid || !cookie) return fail('静默登录没有返回新的会话')
       if (uid !== String(acc.uid)) {
-        // 认证中心里是另一个账号：绝不能悄悄换掉当前账号的登录态
-        return fail('认证中心里是另一个账号（' + uid + '），已放弃自动切换')
+        // 认证中心里是另一个账号：绝不能悄悄换掉当前账号的登录态。
+        // 多账号时这很常见——一台设备的 CASTGC 只有一份，谁最后登录就是谁。
+        return fail(
+          '认证中心里是另一个账号（' +
+            uid +
+            '）的会话，无法给当前账号静默续期，需要重新登录一次'
+        )
       }
       const ok = succeed(uid, cookie)
       // 后台闹钟任务里存的是排闹钟那一刻的 cookie，不同步的话

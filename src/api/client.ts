@@ -1,6 +1,6 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
 import { silentRelogin } from '@/session'
-import { currentCookie } from '@/store/account'
+import { currentCookie, currentUid } from '@/store/account'
 
 export const HOST = 'http://2ndc.ahpu.edu.cn'
 /** 运行在原生壳里：走原生 HTTP 绕开 CORS；网页版：走同源 /api 反代 */
@@ -21,6 +21,12 @@ export interface ReqOptions {
   params?: Record<string, string | number | undefined | null>
   form?: Record<string, string | number | undefined | null>
   cookie?: string | null
+  /**
+   * 这次请求代表哪个账号。
+   * 多账号场景下自动报名会替别的账号发请求，会话失效时不能拿「当前账号」的
+   * 静默重登结果去重放——认证中心里那个会话未必是他本人。
+   */
+  uid?: string
   /** 内部标记：这个请求已经因为会话失效重放过一次，不要再循环 */
   retried?: boolean
 }
@@ -102,6 +108,9 @@ export async function req<T = any>(path: string, o: ReqOptions = {}): Promise<T>
     return await send<T>(path, o)
   } catch (e) {
     if (!(e instanceof SessionExpiredError) || !NATIVE || o.retried) throw e
+    // 替别人发请求时不做静默重登：CAS 里那个会话是当前账号的，
+    // 换出来的 ticket 也属于当前账号，拿去重放别人的请求只会串号。
+    if (o.uid && o.uid !== currentUid.value) throw e
     const ok = await silentRelogin()
     if (!ok) throw e
     // 调用方传的是旧 cookie 快照，重登后必须换成 store 里的最新值

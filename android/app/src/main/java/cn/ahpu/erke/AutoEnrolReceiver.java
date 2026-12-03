@@ -39,6 +39,9 @@ import java.util.Map;
  * 300ms 一个闹钟根本排不进去。所以做法是「一次唤醒 → 在广播里密集循环」，
  * 一轮最多跑 40 秒（后台广播的时限约 60 秒，留余量），
  * 没结果就链式重排 1 秒后再来一轮，直到窗口结束。
+ *
+ * 多账号：任务键是 `uid@acid`，结果里也带 uid，前端才知道这条结果属于谁。
+ * 通知里会带账号名，两个人同时在抢时不会看串。
  */
 public class AutoEnrolReceiver extends BroadcastReceiver {
 
@@ -89,6 +92,9 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
 
         final String acid = intent.getStringExtra("acid");
         if (acid == null || acid.isEmpty()) return;
+        // 新闹钟带完整任务键（uid@acid）；旧闹钟没有，回退到旧的纯 acid 键
+        String k = intent.getStringExtra("key");
+        final String key = (k == null || k.isEmpty()) ? AutoEnrolPlugin.JOB_PREFIX + acid : k;
         final int slot = intent.getIntExtra("slot", AutoEnrolPlugin.SLOT_FIRST);
         final boolean warm = AutoEnrolPlugin.ACTION_WARM.equals(action);
         if (!warm && !AutoEnrolPlugin.ACTION_RUN.equals(action)) return;
@@ -111,9 +117,9 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
             }
             try {
                 if (warm) {
-                    runWarm(app, acid, slot);
+                    runWarm(app, key, acid, slot);
                 } else {
-                    run(app, acid);
+                    run(app, key, acid);
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "auto enrol crashed", t);
@@ -131,27 +137,29 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
     /* ---------------- 开抢前：会话探活 ---------------- */
 
     /**
-     * 开抢前探一次接口（-60 分钟、-3 分钟各一次）。
+     * 开抢前探一次接口（-60/-30/-10/-3 分钟各一次）。
      * 一是把服务端会话续上（学校 session 空闲超时会作废，这是后台自动报名最常见的失败原因）；
      * 二是提前探明 cookie 是否已经失效——失效就立刻通知，用户还有时间手动救场。
      *
      * 后台没法真的"重新登录"（启动 Activity 会被系统拦），所以这里只探活 + 提醒；
-     * App 在前台时前端会自己做静默重登，那一路才是真正换新会话。
+     * 用户在 App 的收藏页点「刷新登录」那一路才是真正换新会话。
      */
-    private void runWarm(Context ctx, String acid, int slot) {
+    private void runWarm(Context ctx, String key, String acid, int slot) {
         SharedPreferences sp = AutoEnrolPlugin.prefs(ctx);
-        String raw = sp.getString(AutoEnrolPlugin.JOB_PREFIX + acid, null);
+        String raw = sp.getString(key, null);
         if (raw == null) return; // 已被取消
 
         String uid;
         String cookie;
         String name;
+        String account;
         long at;
         try {
             JSONObject job = new JSONObject(raw);
             uid = job.optString("uid");
             cookie = job.optString("cookie");
             name = job.optString("name");
+            account = job.optString("account");
             at = job.optLong("at", 0);
         } catch (Exception e) {
             return;
@@ -184,11 +192,12 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
         String title = slot == AutoEnrolPlugin.SLOT_PREWARM
             ? "登录已失效，开抢会失败"
             : "登录已过期，自动报名将失败";
-        String text = (name == null || name.isEmpty() ? acid : name)
+        String who = account == null || account.isEmpty() ? "" : "（" + account + "）";
+        String text = who + (name == null || name.isEmpty() ? acid : name)
             + (slot == AutoEnrolPlugin.SLOT_PREWARM
-                ? "：还有不到 1 小时开抢，趁现在打开 App 重新登录一次"
-                : "：请打开 App 重新登录一次，还来得及手动报名");
-        notifyRaw(ctx, acid, title, text);
+                ? "：还有不到 1 小时开抢，趁现在打开 App 切到该账号点「刷新登录」"
+                : "：请打开 App 切到该账号点「刷新登录」，还来得及手动报名");
+        notifyRaw(ctx, key, acid, title, text);
     }
 
     /* ---------------- 开抢那一刻：提交报名 ---------------- */
@@ -197,14 +206,15 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
      * 读任务 → 密集重试 → 没结果就链式再来一轮。
      * 只有成功、名额满/明确失败、或窗口结束才写终态结果并通知。
      */
-    private void run(Context ctx, String acid) {
+    private void run(Context ctx, String key, String acid) {
         SharedPreferences sp = AutoEnrolPlugin.prefs(ctx);
-        String raw = sp.getString(AutoEnrolPlugin.JOB_PREFIX + acid, null);
+        String raw = sp.getString(key, null);
         if (raw == null) return; // 已被取消
 
         String uid;
         String cookie;
         String name;
+        String account;
         long at;
         int attempts;
         int bursts;
@@ -213,15 +223,16 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
             uid = job.optString("uid");
             cookie = job.optString("cookie");
             name = job.optString("name");
+            account = job.optString("account");
             at = job.optLong("at", 0);
             attempts = job.optInt("attempts", 0);
             bursts = job.optInt("bursts", 0);
         } catch (Exception e) {
-            sp.edit().remove(AutoEnrolPlugin.JOB_PREFIX + acid).apply();
+            sp.edit().remove(key).apply();
             return;
         }
         if (uid.isEmpty() || cookie.isEmpty()) {
-            sp.edit().remove(AutoEnrolPlugin.JOB_PREFIX + acid).apply();
+            sp.edit().remove(key).apply();
             return;
         }
 
@@ -229,7 +240,8 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
         long windowEnd = at + WINDOW_MS;
 
         // 前台可能已经报上了：成功结果很新就不用再打
-        String prev = sp.getString(AutoEnrolPlugin.RESULT_PREFIX + acid, null);
+        String resKey = resultKeyOf(uid, acid);
+        String prev = sp.getString(resKey, null);
         boolean skip = false;
         if (prev != null) {
             try {
@@ -243,25 +255,27 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
             }
         }
         if (skip) {
-            sp.edit().remove(AutoEnrolPlugin.JOB_PREFIX + acid).apply();
+            sp.edit().remove(key).apply();
             return;
         }
 
         // 闹钟来晚了（ROM 延迟），窗口已过就只记一次迟到，不打扰用户
         if (now > windowEnd + 30_000L) {
-            sp.edit().remove(AutoEnrolPlugin.JOB_PREFIX + acid).apply();
+            sp.edit().remove(key).apply();
             return;
         }
 
         long burstEnd = Math.min(now + BURST_MS, windowEnd);
         String lastMsg = null;
+        String who = account == null || account.isEmpty() ? "" : "（" + account + "）";
+        String label = who + (name == null || name.isEmpty() ? acid : name);
 
         while (true) {
             long t = System.currentTimeMillis();
             if (t > burstEnd) break;
 
-            // 每轮重读任务：前台静默重登后会 updateCookie，别一直用旧会话打
-            String cur = sp.getString(AutoEnrolPlugin.JOB_PREFIX + acid, null);
+            // 每轮重读任务：前台刷新登录后会 updateCookie，别一直用旧会话打
+            String cur = sp.getString(key, null);
             if (cur == null) return; // 被取消了（用户关掉开关、或前台已成功）
             try {
                 JSONObject job = new JSONObject(cur);
@@ -275,22 +289,20 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
             attempts++;
 
             if (o.ok) {
-                publish(sp, acid, true, o.msg, attempts, "enrol", true);
-                notifyRaw(ctx, acid, "自动报名成功",
-                    (name == null || name.isEmpty() ? acid : name) + "：" + o.msg);
+                publish(sp, key, uid, acid, true, o.msg, attempts, "enrol", true);
+                notifyRaw(ctx, key, acid, "自动报名成功", label + "：" + o.msg);
                 return;
             }
             if (o.fatal) {
-                publish(sp, acid, false, o.msg, attempts, "fatal", true);
-                notifyRaw(ctx, acid, "自动报名未完成",
-                    (name == null || name.isEmpty() ? acid : name) + "：" + o.msg);
+                publish(sp, key, uid, acid, false, o.msg, attempts, "fatal", true);
+                notifyRaw(ctx, key, acid, "自动报名未完成", label + "：" + o.msg);
                 return;
             }
 
             // 可重试：只更新次数和"正在重试"的中间结果，不通知、不终结
             lastMsg = o.msg;
-            saveJob(sp, acid, attempts, bursts);
-            publish(sp, acid, false, o.msg + "，正在重试…", attempts, "retry", false);
+            saveJob(sp, key, attempts, bursts);
+            publish(sp, key, uid, acid, false, o.msg + "，正在重试…", attempts, "retry", false);
 
             long gap = (System.currentTimeMillis() - at) < FAST_PHASE_MS ? FAST_GAP_MS : SLOW_GAP_MS;
             try {
@@ -304,16 +316,22 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
         long after = System.currentTimeMillis();
         if (after < windowEnd) {
             // 这一轮没结果但窗口还在：隔 1 秒再唤醒一轮，继续往下打
-            saveJob(sp, acid, attempts, bursts + 1);
-            AutoEnrolPlugin.alarmAt(ctx, acid, AutoEnrolPlugin.SLOT_FIRST, after + CHAIN_DELAY_MS);
+            saveJob(sp, key, attempts, bursts + 1);
+            AutoEnrolPlugin.alarmAt(ctx, key, AutoEnrolPlugin.SLOT_FIRST, after + CHAIN_DELAY_MS);
             return;
         }
 
         // 窗口用完了还没报上
         String msg = lastMsg == null ? "报名窗口已结束，仍未成功" : lastMsg;
-        publish(sp, acid, false, msg, attempts, "fatal", true);
-        notifyRaw(ctx, acid, "自动报名未完成",
-            (name == null || name.isEmpty() ? acid : name) + "：" + msg);
+        publish(sp, key, uid, acid, false, msg, attempts, "fatal", true);
+        notifyRaw(ctx, key, acid, "自动报名未完成", label + "：" + msg);
+    }
+
+    /** 结果键：新任务带 uid，旧任务（uid 为空）沿用旧键 */
+    private static String resultKeyOf(String uid, String acid) {
+        return uid == null || uid.isEmpty()
+            ? AutoEnrolPlugin.RESULT_PREFIX + acid
+            : AutoEnrolPlugin.resultKey(uid, acid);
     }
 
     /** 一次提交的结果分类 */
@@ -391,14 +409,14 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
     }
 
     /** 只更新任务里的计数，不动其它字段 */
-    private static void saveJob(SharedPreferences sp, String acid, int attempts, int bursts) {
-        String raw = sp.getString(AutoEnrolPlugin.JOB_PREFIX + acid, null);
+    private static void saveJob(SharedPreferences sp, String key, int attempts, int bursts) {
+        String raw = sp.getString(key, null);
         if (raw == null) return;
         try {
             JSONObject job = new JSONObject(raw);
             job.put("attempts", attempts);
             job.put("bursts", bursts);
-            sp.edit().putString(AutoEnrolPlugin.JOB_PREFIX + acid, job.toString()).apply();
+            sp.edit().putString(key, job.toString()).apply();
         } catch (Exception ignored) {
             // 脏数据不影响继续重试
         }
@@ -408,12 +426,13 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
      * 写终态/中间结果。
      * @param finish true 表示这次开抢到此为止，顺手清掉任务，后续链式闹钟不会再排
      */
-    private static void publish(SharedPreferences sp, String acid, boolean ok, String msg,
-                                int attempts, String kind, boolean finish) {
+    private static void publish(SharedPreferences sp, String key, String uid, String acid,
+                                boolean ok, String msg, int attempts, String kind, boolean finish) {
         try {
+            String resKey = resultKeyOf(uid, acid);
             // 前台可能刚报成功并写了结果，别用"正在重试"把它盖回去
             if (!finish && !ok) {
-                String prev = sp.getString(AutoEnrolPlugin.RESULT_PREFIX + acid, null);
+                String prev = sp.getString(resKey, null);
                 if (prev != null) {
                     JSONObject p = new JSONObject(prev);
                     if (p.optBoolean("ok", false)
@@ -425,21 +444,21 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
 
             JSONObject res = new JSONObject();
             res.put("acid", acid);
+            res.put("uid", uid == null ? "" : uid);
             res.put("at", System.currentTimeMillis());
             res.put("ok", ok);
             res.put("msg", msg);
             res.put("attempts", attempts);
             res.put("kind", kind);
-            SharedPreferences.Editor ed = sp.edit()
-                .putString(AutoEnrolPlugin.RESULT_PREFIX + acid, res.toString());
-            if (finish) ed.remove(AutoEnrolPlugin.JOB_PREFIX + acid);
+            SharedPreferences.Editor ed = sp.edit().putString(resKey, res.toString());
+            if (finish) ed.remove(key);
             ed.apply();
         } catch (Exception ignored) {
             // 写不进去也不影响通知
         }
     }
 
-    private void notifyRaw(Context ctx, String acid, String title, String text) {
+    private void notifyRaw(Context ctx, String key, String acid, String title, String text) {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
@@ -457,7 +476,7 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
             open.putExtra("acid", acid);
             int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) piFlags |= PendingIntent.FLAG_IMMUTABLE;
-            PendingIntent pi = PendingIntent.getActivity(ctx, acid.hashCode(), open, piFlags);
+            PendingIntent pi = PendingIntent.getActivity(ctx, key.hashCode(), open, piFlags);
 
             NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
@@ -468,7 +487,8 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setContentIntent(pi);
 
-            nm.notify(acid.hashCode(), b.build());
+            // 两个账号同时报同一个活动时，通知不能互相覆盖
+            nm.notify(key.hashCode(), b.build());
         } catch (Exception e) {
             Log.w(TAG, "notify failed", e);
         }
@@ -488,7 +508,8 @@ public class AutoEnrolReceiver extends BroadcastReceiver {
                 long prewarmAt = job.optLong("prewarmAt", 0);
                 if (acid.isEmpty()) continue;
                 if (at + 60_000 < now) continue; // 已经彻底错过，不再重排
-                AutoEnrolPlugin.reschedule(ctx, acid, at, warmAt, prewarmAt);
+                // 用存储键重排：新键是 uid@acid，旧键就是 acid，两者都能原样还原
+                AutoEnrolPlugin.reschedule(ctx, e.getKey(), at, warmAt, prewarmAt);
             } catch (Exception ignored) {
                 // 单条坏了不影响其它任务
             }
