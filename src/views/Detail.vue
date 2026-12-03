@@ -12,16 +12,8 @@ import type { SignCode } from '@/store/signcode'
 import { recordMyActivity, wuyuOf } from '@/store/myActivity'
 import { scheduleReminderDetailed, cancelReminder } from '@/notify'
 import { isFavorite, toggleFavorite, getFavorite, refreshSnapshot } from '@/store/favorite'
-import {
-  coEnrol,
-  partnerAccounts,
-  activePartners,
-  setCoEnrol,
-  togglePartner,
-  isPartnerOn,
-  coEnrolActivity,
-  summarizeCoResults
-} from '@/store/coEnrol'
+import { activePartners, coEnrolActivity, summarizeCoResults } from '@/store/coEnrol'
+import CoEnrolPicker from '@/components/CoEnrolPicker.vue'
 import { scheduleNative, cancelNativeSchedule, canScheduleExact, NATIVE } from '@/autoEnrol'
 import { maybePromptKeepAlive } from '@/keepalive'
 import { renderQr } from '@/qr'
@@ -382,10 +374,6 @@ async function doEnrol() {
   }
 }
 
-function onSwitch(e: Event) {
-  setCoEnrol((e.target as HTMLInputElement).checked)
-}
-
 function confirmEnrol() {
   if (!canEnrolNow.value) return
   const n = activePartners.value.length
@@ -629,35 +617,8 @@ onMounted(load)
           <p class="body-text">{{ ac.BODY }}</p>
         </section>
 
-        <section class="block co" v-if="!seemsEnrolled && partnerAccounts.length">
-          <div class="co-hd">
-            <div>
-              <h2>共同报名</h2>
-              <p class="co-sub">点「报名」时，和勾上的账号同时提交（各用自己的登录态）</p>
-            </div>
-            <label class="switch">
-              <input type="checkbox" :checked="coEnrol.on" @change="onSwitch" />
-              <span class="slider" />
-            </label>
-          </div>
-
-          <div class="co-list" :class="{ dim: !coEnrol.on }">
-            <button
-              v-for="a in partnerAccounts"
-              :key="a.id"
-              class="co-a"
-              :class="{ on: coEnrol.on && isPartnerOn(a.uid) }"
-              :disabled="!coEnrol.on"
-              @click="togglePartner(a.uid)"
-            >
-              <span class="co-ava">
-                <img v-if="a.avatar" :src="a.avatar" alt="" />
-                <i v-else>{{ (a.name || '同').slice(-1) }}</i>
-                <b class="co-ck">✓</b>
-              </span>
-              <span class="co-n">{{ a.name || '未命名' }}</span>
-            </button>
-          </div>
+        <section class="block" v-if="!seemsEnrolled">
+          <CoEnrolPicker title="共同报名" />
         </section>
 
         <section class="block" v-if="detail.member && detail.member.length">
@@ -1169,162 +1130,6 @@ onMounted(load)
 .block h2 {
   margin: 0 0 8px;
   font-size: 14px;
-  font-weight: 700;
-}
-
-.co-hd {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.co-hd h2 {
-  margin: 0;
-}
-
-.co-sub {
-  margin: 4px 0 0;
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--md-on-surface-3);
-}
-
-/* 开关（与设置页同一套观感） */
-.switch {
-  position: relative;
-  width: 46px;
-  height: 27px;
-  flex: none;
-  margin-top: 2px;
-}
-
-.switch input {
-  opacity: 0;
-  width: 0;
-  height: 0;
-}
-
-.slider {
-  position: absolute;
-  inset: 0;
-  background: var(--md-surface-3);
-  border-radius: var(--radius-full);
-  transition: 0.2s;
-  cursor: pointer;
-}
-
-.slider::before {
-  content: '';
-  position: absolute;
-  width: 21px;
-  height: 21px;
-  left: 3px;
-  top: 3px;
-  background: #fff;
-  border-radius: 50%;
-  transition: 0.2s;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
-}
-
-.switch input:checked + .slider {
-  background: var(--md-primary);
-}
-
-.switch input:checked + .slider::before {
-  transform: translateX(19px);
-}
-
-.co-list {
-  display: flex;
-  gap: 10px;
-  overflow-x: auto;
-  margin-top: 12px;
-  padding-bottom: 2px;
-}
-
-.co-list.dim {
-  opacity: 0.45;
-}
-
-.co-a {
-  flex: none;
-  width: 56px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  background: transparent;
-  padding: 0;
-}
-
-.co-ava {
-  position: relative;
-  width: 44px;
-  height: 44px;
-  border-radius: var(--radius-full);
-  background: var(--md-surface-2);
-  color: var(--md-on-surface-3);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 800;
-  font-size: 15px;
-  border: 2px solid transparent;
-  transition: 0.18s;
-}
-
-.co-ava img {
-  width: 100%;
-  height: 100%;
-  border-radius: var(--radius-full);
-  object-fit: cover;
-  display: block;
-}
-
-.co-ava i {
-  font-style: normal;
-}
-
-/* 勾上的账号：主色描边 + 右下角对勾 */
-.co-a.on .co-ava {
-  border-color: var(--md-primary);
-}
-
-.co-ck {
-  position: absolute;
-  right: -2px;
-  bottom: -2px;
-  width: 16px;
-  height: 16px;
-  border-radius: var(--radius-full);
-  background: var(--md-surface-3);
-  color: var(--md-surface);
-  border: 1.5px solid var(--md-surface);
-  font-size: 9px;
-  font-style: normal;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: 0.18s;
-}
-
-.co-a.on .co-ck {
-  background: var(--md-primary);
-  color: #fff;
-}
-
-.co-n {
-  font-size: 10.5px;
-  max-width: 56px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--md-on-surface-2);
-}
-
-.co-a.on .co-n {
-  color: var(--md-on-surface);
   font-weight: 700;
 }
 

@@ -6,6 +6,7 @@ import { Capacitor } from '@capacitor/core'
 import { LocalNotifications } from '@capacitor/local-notifications'
 import { settings, resetSettings, humanMinutes } from '@/store/settings'
 import { currentAccount, setAccountProfile } from '@/store/account'
+import CoEnrolPicker from '@/components/CoEnrolPicker.vue'
 import { extractColleges, knownOrgNames } from '@/data/colleges'
 import { ensureChannel, pendingList as fetchPending, type PendingItem } from '@/notify'
 import { fetchLatestRelease, compareVersion, formatSize } from '@/api/update'
@@ -352,6 +353,15 @@ function doReset() {
           <input v-model.number="settings.actLeadMinutes" type="number" min="0" />
           <span class="unit">分钟（{{ humanMinutes(settings.actLeadMinutes) }}）</span>
         </div>
+      </section>
+
+      <!-- 共同报名 -->
+      <section class="card sec">
+        <CoEnrolPicker
+          title="共同报名"
+          desc="勾上的账号会在你点「报名」时和你同时提交；自动报名抢上后也会替他们补一次。换活动想临时改，在活动详情页也能直接勾。"
+          empty-text="还没有别的账号。在首页点右上角头像 →「＋ 添加」，登录第二个账号后就能一起报名了。"
+        />
       </section>
 
       <!-- 保活 -->
