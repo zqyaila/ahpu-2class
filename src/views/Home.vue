@@ -57,6 +57,8 @@ const QrScan = registerPlugin<any>('QrScan')
 
 /** 账号快捷切换面板 */
 const sheetOpen = ref(false)
+/** 下拉的锚点：头像本身的实时位置 */
+const avatarEl = ref<HTMLElement | null>(null)
 
 const router = useRouter()
 
@@ -558,7 +560,13 @@ onBeforeUnmount(() => {
         <button class="icon-btn" aria-label="刷新" @click="refresh">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg>
         </button>
-        <button class="avatar" aria-label="切换账号" @click="sheetOpen = true">
+        <button
+          ref="avatarEl"
+          class="avatar"
+          :class="{ open: sheetOpen }"
+          aria-label="切换账号"
+          @click="sheetOpen = !sheetOpen"
+        >
           <img v-if="currentAccount?.avatar" :src="currentAccount.avatar" alt="" />
           <span v-else>{{ accountLabel() }}</span>
           <i v-if="accountState.accounts.length > 1" class="acc-dot">
@@ -729,7 +737,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <AccountSheet :open="sheetOpen" @close="sheetOpen = false" />
+    <AccountSheet :open="sheetOpen" :anchor="avatarEl" @close="sheetOpen = false" />
   </div>
 </template>
 
@@ -803,6 +811,12 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-full);
   object-fit: cover;
   display: block;
+}
+
+/* 展开状态下头像加一圈主色描边，和下面垂出来的面板连成一体 */
+.avatar.open {
+  border-color: var(--md-primary);
+  box-shadow: 0 0 0 2px var(--md-primary-container);
 }
 
 /* 多个账号时头像右上角显示账号数，暗示"这里可以切换" */

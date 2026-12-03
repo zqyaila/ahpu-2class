@@ -1,112 +1,149 @@
 <script setup lang="ts">
 /**
- * 账号快捷切换面板。
+ * 账号快捷切换：点头像，头像下面垂下来一列其他人的头像，点谁就切谁。
  *
- * 以前换账号要「我的 → 账号管理 → 点一个 → 回首页」，帮朋友抢的时候一天要重复好几遍。
- * 这里从首页头像直接拉起，一步切换；每个人的收藏、筛选、提醒都是独立的，
- * 所以切换后首页看到的就是那个人的东西。
+ * 位置按头像的实时位置算（fixed 定位），所以不用管 header 的层级和 overflow；
+ * 页面一滚动就收起，避免跟着滚走对不上。
  */
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { accountState, currentAccount, switchAccount } from '@/store/account'
 import { autoEnrolCount } from '@/store/favorite'
 
-defineProps<{ open: boolean }>()
+const props = defineProps<{ open: boolean; anchor?: HTMLElement | null }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 
 const router = useRouter()
 
-/** 最近用过的排前面，正在用的一定在最上 */
-const accounts = computed(() =>
-  [...accountState.accounts].sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0))
+/** 面板左上角相对视口的坐标（右边距对齐头像右边） */
+const pos = ref({ top: 64, right: 12 })
+
+/** 最近用过的排前面；当前账号不在下拉里（它就在头像上） */
+const others = computed(() =>
+  accountState.accounts
+    .filter((a) => a.id !== currentAccount.value?.id)
+    .sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0))
 )
 
-function isCurrent(id: string) {
-  return currentAccount.value?.id === id
+function measure() {
+  const el = props.anchor
+  if (!el) {
+    pos.value = { top: 64, right: 12 }
+    return
+  }
+  const r = el.getBoundingClientRect()
+  pos.value = {
+    top: r.bottom + 8,
+    // 头像右边到屏幕右边的距离，让面板右边缘和头像右边缘对齐
+    right: Math.max(8, Math.round(window.innerWidth - r.right))
+  }
+}
+
+function close() {
+  emit('close')
 }
 
 function pick(id: string) {
-  // switchAccount 会同步通知各 store 重载，首页自己会刷新，这里只管关面板
-  if (!isCurrent(id)) switchAccount(id)
-  emit('close')
+  // switchAccount 会同步通知各 store 重载，首页自己会刷新，这里只管收面板
+  switchAccount(id)
+  close()
 }
 
 function go(path: string) {
-  emit('close')
+  close()
   router.push(path)
 }
+
+watch(
+  () => props.open,
+  (v) => {
+    if (v) {
+      measure()
+      window.addEventListener('scroll', close, true)
+      window.addEventListener('resize', measure)
+    } else {
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('resize', measure)
+    }
+  }
+)
+
+onBeforeUnmount(() => {
+  window.removeEventListener('scroll', close, true)
+  window.removeEventListener('resize', measure)
+})
 </script>
 
 <template>
   <teleport to="body">
-    <div v-if="open" class="mask" @click.self="emit('close')">
-      <div class="sheet">
-        <div class="grip" />
-        <div class="hd">
-          <h3>切换账号</h3>
-          <span class="cnt">{{ accounts.length }} 个</span>
-        </div>
-        <p class="tip">收藏、筛选、提醒按账号各自保存；开着的自动报名会继续在后台跑。</p>
+    <div v-if="open" class="mask" @click="close" @touchmove.prevent />
 
-        <div class="list">
+    <transition name="drop">
+      <div
+        v-if="open"
+        class="drop"
+        :style="{ top: pos.top + 'px', right: pos.right + 'px' }"
+        @click.stop
+      >
+        <div class="cur">
+          <span class="cn">{{ currentAccount?.name || '未命名账号' }}</span>
+          <em>当前</em>
+        </div>
+
+        <div v-if="others.length" class="list">
           <button
-            v-for="a in accounts"
+            v-for="a in others"
             :key="a.id"
-            class="item"
-            :class="{ on: isCurrent(a.id) }"
+            class="row"
+            :aria-label="'切换到 ' + (a.name || '未命名账号')"
             @click="pick(a.id)"
           >
             <span class="ava">
               <img v-if="a.avatar" :src="a.avatar" alt="" />
               <i v-else>{{ (a.name || '同').slice(-1) }}</i>
+              <b v-if="autoEnrolCount(a.uid) > 0" class="dot" />
             </span>
-            <span class="info">
-              <span class="nm">
-                {{ a.name || '未命名账号' }}
-                <em v-if="isCurrent(a.id)" class="badge">当前</em>
+            <span class="txt">
+              <span class="n">{{ a.name || '未命名账号' }}</span>
+              <span class="s">
+                {{ autoEnrolCount(a.uid) > 0 ? `抢 ${autoEnrolCount(a.uid)} 个` : (a.xh || String(a.uid).slice(0, 8)) }}
               </span>
-              <span class="sub">{{ a.xh || a.uid.slice(0, 10) + '…' }}</span>
             </span>
-            <span v-if="autoEnrolCount(a.uid) > 0" class="sc">
-              抢 {{ autoEnrolCount(a.uid) }} 个
-            </span>
-            <span v-else-if="isCurrent(a.id)" class="tick">✓</span>
           </button>
         </div>
 
-        <p class="note">
-          学校认证中心一台设备只保留一个会话：非当前账号的登录过期后，
-          要切过去点一次「刷新登录」重新登（可能会要密码），后台报名才会继续。
-        </p>
+        <p v-else class="empty">还没有其他账号</p>
 
-        <div class="acts">
-          <button class="act" @click="go('/login?add=1')">+ 添加账号</button>
-          <button class="act ghost" @click="go('/accounts')">管理账号</button>
+        <div class="foot">
+          <button class="f" @click="go('/login?add=1')">＋ 添加</button>
+          <button class="f" @click="go('/accounts')">管理</button>
         </div>
       </div>
-    </div>
+    </transition>
   </teleport>
 </template>
 
 <style scoped>
+/* 透明遮罩：只为接住"点别处收起"，不压暗，下拉才有"从头像里长出来"的感觉 */
 .mask {
   position: fixed;
   inset: 0;
-  z-index: 60;
-  background: rgba(0, 0, 0, 0.42);
-  display: flex;
-  align-items: flex-end;
-  animation: fade 0.16s ease;
+  z-index: 200;
+  background: rgba(0, 0, 0, 0.06);
+  animation: fade 0.14s ease;
 }
 
-.sheet {
-  width: 100%;
-  max-height: 78vh;
-  overflow-y: auto;
+.drop {
+  position: fixed;
+  z-index: 201;
+  width: 178px;
+  padding: 8px;
+  border-radius: 18px;
   background: var(--md-surface);
-  border-radius: 22px 22px 0 0;
-  padding: 8px 16px calc(16px + env(safe-area-inset-bottom));
-  animation: rise 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  border: 1px solid var(--md-outline);
+  box-shadow: var(--shadow-3);
+  transform-origin: top right;
+  animation: drop-in 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @keyframes fade {
@@ -115,72 +152,70 @@ function go(path: string) {
   }
 }
 
-@keyframes rise {
+@keyframes drop-in {
   from {
-    transform: translateY(24px);
+    opacity: 0;
+    transform: scale(0.86) translateY(-10px);
   }
 }
 
-.grip {
-  width: 36px;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--md-outline);
-  margin: 4px auto 10px;
-}
-
-.hd {
+.cur {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 7px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--md-outline);
 }
 
-.hd h3 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 800;
-}
-
-.cnt {
+.cn {
   font-size: 11.5px;
-  color: var(--md-on-surface-3);
+  font-weight: 700;
+  color: var(--md-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.tip {
-  margin: 6px 0 12px;
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--md-on-surface-3);
+.cur em {
+  flex: none;
+  font-style: normal;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: var(--radius-full);
+  background: var(--md-primary-container);
+  color: var(--md-primary);
+  margin-left: auto;
 }
 
 .list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 2px;
 }
 
-.item {
+.row {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 9px;
   width: 100%;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--md-surface-2);
-  border: 1.5px solid transparent;
+  padding: 5px 6px;
+  border-radius: 12px;
   text-align: left;
+  background: transparent;
 }
 
-.item.on {
-  border-color: var(--md-primary);
-  background: var(--md-primary-container);
+.row:active {
+  background: var(--md-surface-2);
 }
 
 .ava {
-  width: 42px;
-  height: 42px;
-  border-radius: 14px;
-  overflow: hidden;
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-full);
+  overflow: visible;
   flex: none;
   background: linear-gradient(135deg, var(--md-primary), var(--md-tertiary));
   color: #fff;
@@ -188,94 +223,85 @@ function go(path: string) {
   align-items: center;
   justify-content: center;
   font-weight: 800;
-  font-size: 16px;
+  font-size: 13px;
 }
 
 .ava img {
-  width: 100%;
-  height: 100%;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-full);
   object-fit: cover;
+  display: block;
 }
 
 .ava i {
   font-style: normal;
 }
 
-.info {
+/* 这个账号还有自动报名在跑：绿点提示，别手滑切走以为没在抢 */
+.dot {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 9px;
+  height: 9px;
+  border-radius: var(--radius-full);
+  background: var(--md-success);
+  border: 1.5px solid var(--md-surface);
+}
+
+.txt {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
-.nm {
-  font-size: 14px;
+.n {
+  font-size: 12.5px;
   font-weight: 700;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.badge {
-  font-style: normal;
-  font-size: 9.5px;
-  font-weight: 700;
-  padding: 1px 6px;
-  border-radius: var(--radius-full);
-  background: var(--md-primary);
-  color: #fff;
-}
-
-.sub {
-  font-size: 11.5px;
-  color: var(--md-on-surface-3);
-}
-
-.sc {
-  flex: none;
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 3px 8px;
-  border-radius: var(--radius-full);
-  background: var(--md-success-container);
-  color: var(--md-success);
-}
-
-.tick {
-  flex: none;
-  color: var(--md-primary);
-  font-weight: 800;
-}
-
-.note {
-  margin: 12px 0 0;
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--md-surface-2);
-  font-size: 10.5px;
-  line-height: 1.6;
-  color: var(--md-on-surface-3);
-}
-
-.acts {
-  display: flex;
-  gap: 10px;
-  margin-top: 14px;
-}
-
-.act {
-  flex: 1;
-  height: 42px;
-  border-radius: var(--radius-full);
-  background: var(--md-primary);
-  color: #fff;
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.act.ghost {
-  background: var(--md-surface-2);
   color: var(--md-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.s {
+  font-size: 10px;
+  color: var(--md-on-surface-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.empty {
+  margin: 4px 6px 6px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--md-on-surface-3);
+}
+
+.foot {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 7px;
+  border-top: 1px solid var(--md-outline);
+}
+
+.f {
+  flex: 1;
+  height: 28px;
+  border-radius: 10px;
+  background: var(--md-surface-2);
+  color: var(--md-on-surface-2);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.f:active {
+  background: var(--md-primary-container);
+  color: var(--md-primary);
 }
 </style>
