@@ -7,6 +7,7 @@ import { LocalNotifications } from '@capacitor/local-notifications'
 import { settings, resetSettings, humanMinutes } from '@/store/settings'
 import { currentAccount, setAccountProfile } from '@/store/account'
 import CoEnrolPicker from '@/components/CoEnrolPicker.vue'
+import { newPush, checkNow as checkNewNow } from '@/newPush'
 import { extractColleges, knownOrgNames } from '@/data/colleges'
 import { ensureChannel, pendingList as fetchPending, type PendingItem } from '@/notify'
 import { fetchLatestRelease, compareVersion, formatSize } from '@/api/update'
@@ -16,6 +17,23 @@ import pkg from '../../package.json'
 const router = useRouter()
 const APP_VERSION = pkg.version
 const AppUpdate = registerPlugin<any>('AppUpdate')
+
+/* ---------- 新活动推送 ---------- */
+const checkingNew = ref(false)
+const newPushMsg = ref('')
+
+async function doCheckNew() {
+  if (checkingNew.value) return
+  checkingNew.value = true
+  newPushMsg.value = ''
+  try {
+    const r = await checkNewNow(true)
+    newPushMsg.value = r.ok ? (r.found ? `新 ${r.found} 个` : '暂无新的') : r.msg
+  } finally {
+    checkingNew.value = false
+    setTimeout(() => (newPushMsg.value = ''), 5000)
+  }
+}
 
 /* ---------- 检查更新 ---------- */
 const checking = ref(false)
@@ -353,6 +371,37 @@ function doReset() {
           <input v-model.number="settings.actLeadMinutes" type="number" min="0" />
           <span class="unit">分钟（{{ humanMinutes(settings.actLeadMinutes) }}）</span>
         </div>
+      </section>
+
+      <!-- 新活动推送 -->
+      <section class="card sec">
+        <div class="sec-hd">
+          <h2>新活动推送</h2>
+          <label class="switch">
+            <input v-model="newPush.on" type="checkbox" />
+            <span class="slider" />
+          </label>
+        </div>
+        <p class="sec-desc">
+          筛选范围内冒出新活动时推一条通知，带活动名称、级别、时间和学时。
+          后台约每 {{ newPush.minutes }} 分钟看一次，系统省电策略下可能更久。
+        </p>
+
+        <div class="num-row">
+          <span>检查间隔</span>
+          <input v-model.number="newPush.minutes" type="number" min="15" step="15" />
+          <span class="unit">分钟</span>
+        </div>
+
+        <button class="link-row" :disabled="checkingNew || !newPush.on" @click="doCheckNew">
+          <span>{{ checkingNew ? '检查中…' : '立即检查一次' }}</span>
+          <span class="arrow">{{ newPushMsg || '›' }}</span>
+        </button>
+
+        <p class="sec-desc">
+          只统计「可报名」里符合你筛选条件的活动。第一次开启会把当前活动记为已知，
+          不会一下子推几十条；改了筛选条件也会重新记一遍底。
+        </p>
       </section>
 
       <!-- 共同报名 -->

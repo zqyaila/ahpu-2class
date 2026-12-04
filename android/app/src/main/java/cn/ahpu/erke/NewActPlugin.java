@@ -1,0 +1,210 @@
+package cn.ahpu.erke;
+
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.Build;
+
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * 新活动推送：把"谁 + 什么筛选条件 + 多久看一次"交给原生，之后由
+ * NewActReceiver 在后台定期拉列表、比对、发通知。
+ *
+ * 为什么不放在网页层：「有新活动时提醒我」的价值全在"App 没打开的时候"，
+ * 而后台的 JS 定时器会被系统冻死。这里只做配置存储与闹钟排程，
+ * 判定逻辑集中在 Receiver，保证前后台只有一份"已见活动"记录。
+ */
+@CapacitorPlugin(name = "NewAct")
+public class NewActPlugin extends Plugin {
+
+    static final String PREFS = "erke_new_act";
+    static final String CFG = "cfg";
+    static final String ACTION_CHECK = "cn.ahpu.erke.NEW_ACT_CHECK";
+    /** 闹钟的 requestCode，全 App 只有一个新活动检查闹钟 */
+    static final int REQ_CHECK = 2001;
+    /** 系统对后台唤醒有下限，比这更频繁没有意义 */
+    static final int MIN_MINUTES = 15;
+
+    static SharedPreferences prefs(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** 供 Receiver 读取 */
+    static JSONObject loadConfig(Context ctx) {
+        try {
+            String raw = prefs(ctx).getString(CFG, null);
+            if (raw == null) return null;
+            return new JSONObject(raw);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    @PluginMethod
+    public void configure(PluginCall call) {
+        String uid = str(call.getString("uid"));
+        String cookie = str(call.getString("cookie"));
+        boolean on = Boolean.TRUE.equals(call.getBoolean("on", false)) && !uid.isEmpty() && !cookie.isEmpty();
+        int minutes = Math.max(MIN_MINUTES, intOf(call.getInt("minutes", 30), 30));
+
+        try {
+            JSONObject cfg = new JSONObject();
+            cfg.put("uid", uid);
+            cfg.put("cookie", cookie);
+            cfg.put("on", on);
+            cfg.put("minutes", minutes);
+            cfg.put("filterOn", !Boolean.FALSE.equals(call.getBoolean("filterOn", true)));
+            cfg.put("xq", toJsonArray(call.getArray("xq")));
+            cfg.put("mxdx", toJsonArray(call.getArray("mxdx")));
+            cfg.put("colleges", toJsonArray(call.getArray("colleges")));
+            prefs(getContext()).edit().putString(CFG, cfg.toString()).apply();
+        } catch (Exception e) {
+            call.reject("保存配置失败: " + e.getMessage());
+            return;
+        }
+
+        final Context ctx = getContext();
+        if (on) {
+            scheduleNext(ctx, minutes);
+            // 第一次开启：立刻跑一次把当前活动记成基线，否则要等 30 分钟才开始生效
+            if (!prefs(ctx).contains("seen_" + uid)) {
+                new Thread(() -> {
+                    try {
+                        NewActReceiver.runCheck(ctx.getApplicationContext());
+                    } catch (Exception ignored) {
+                        // 基线没建起来下次检查会再建
+                    }
+                }).start();
+            }
+        } else {
+            cancel(ctx);
+        }
+        call.resolve();
+    }
+
+    /**
+     * 立刻检查一次。前台调用时用户就在看屏幕，结果也直接回给界面。
+     * 网络请求放到子线程，避免卡住 Capacitor 的桥线程。
+     */
+    @PluginMethod
+    public void checkNow(final PluginCall call) {
+        final Context ctx = getContext().getApplicationContext();
+        new Thread(() -> {
+            int found = 0;
+            String msg = "";
+            try {
+                NewActReceiver.Result r = NewActReceiver.runCheck(ctx);
+                found = r.found;
+                msg = r.msg;
+            } catch (Exception e) {
+                msg = "检查失败: " + e.getMessage();
+            }
+            JSObject ret = new JSObject();
+            ret.put("found", found);
+            ret.put("msg", msg);
+            call.resolve(ret);
+        }).start();
+    }
+
+    @PluginMethod
+    public void stop(PluginCall call) {
+        cancel(getContext());
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void state(PluginCall call) {
+        JSONObject cfg = loadConfig(getContext());
+        JSObject ret = new JSObject();
+        if (cfg == null) {
+            ret.put("on", false);
+            ret.put("minutes", 30);
+        } else {
+            ret.put("on", cfg.optBoolean("on", false));
+            ret.put("minutes", cfg.optInt("minutes", 30));
+            ret.put("lastAt", cfg.optLong("lastAt", 0));
+            ret.put("lastFound", cfg.optInt("lastFound", 0));
+        }
+        call.resolve(ret);
+    }
+
+    /* ---------------- 闹钟 ---------------- */
+
+    static PendingIntent pending(Context ctx) {
+        Intent i = new Intent(ctx, NewActReceiver.class);
+        i.setAction(ACTION_CHECK);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(ctx, REQ_CHECK, i, flags);
+    }
+
+    /** 排下一次检查。用 allowWhileIdle 而不是精确闹钟：这个不需要准点，省电更重要 */
+    static void scheduleNext(Context ctx, int minutes) {
+        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) return;
+        long at = System.currentTimeMillis() + Math.max(MIN_MINUTES, minutes) * 60_000L;
+        PendingIntent pi = pending(ctx);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+            } else {
+                am.set(AlarmManager.RTC_WAKEUP, at, pi);
+            }
+        } catch (Exception ignored) {
+            // 排不上就等下次 App 打开时补，不影响其它功能
+        }
+    }
+
+    static void cancel(Context ctx) {
+        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+        if (am != null) {
+            try {
+                am.cancel(pending(ctx));
+            } catch (Exception ignored) {
+                // 没排过也没关系
+            }
+        }
+    }
+
+    /** 开机 / 覆盖安装后重排（闹钟会随进程一起丢） */
+    static void rescheduleIfOn(Context ctx) {
+        JSONObject cfg = loadConfig(ctx);
+        if (cfg == null) return;
+        if (cfg.optBoolean("on", false)) scheduleNext(ctx, cfg.optInt("minutes", 30));
+    }
+
+    /* ---------------- 小工具 ---------------- */
+
+    private static String str(String s) {
+        return s == null ? "" : s;
+    }
+
+    private static int intOf(Integer v, int def) {
+        return v == null ? def : v;
+    }
+
+    private static JSONArray toJsonArray(JSArray arr) {
+        JSONArray out = new JSONArray();
+        if (arr == null) return out;
+        try {
+            for (int i = 0; i < arr.length(); i++) {
+                Object v = arr.get(i);
+                if (v != null) out.put(String.valueOf(v));
+            }
+        } catch (Exception ignored) {
+            // 取不出来的项直接跳过，别让整个配置失败
+        }
+        return out;
+    }
+}

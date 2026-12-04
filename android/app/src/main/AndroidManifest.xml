@@ -75,6 +75,17 @@
             </intent-filter>
         </receiver>
 
+        <!-- 新活动推送：定期拉一次列表，筛选范围内有新增就发通知 -->
+        <receiver
+            android:name=".NewActReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- 自恢复：被划掉后台 / 崩溃 / 周期自检，三条路都从这里把 App 拉回来 -->
         <receiver
             android:name=".ReviveReceiver"

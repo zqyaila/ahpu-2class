@@ -1,0 +1,196 @@
+/**
+ * 新活动推送：筛选范围内冒出新活动时发通知。
+ *
+ * 为什么主体在原生（`NewActPlugin` / `NewActReceiver`）：
+ * 用户要的是"不用打开 App 也能收到"，而网页层的定时器在后台会被冻死。
+ * 所以这里只负责**把判定所需的一切喂给原生**——当前账号的 cookie、筛选条件、
+ * 检查间隔——真正拉列表、比对、发通知都在原生做。
+ *
+ * 好处是"已见活动"只有一份（原生 SharedPreferences），不会出现前台和后台
+ * 各记一套、互相把对方推过的又推一遍。
+ */
+import { reactive, watch } from 'vue'
+import { Capacitor, registerPlugin } from '@capacitor/core'
+import { currentAccount, onAccountSwitch } from '@/store/account'
+import { settings } from '@/store/settings'
+import { ensurePermission } from '@/notify'
+
+const KEY = 'erke.newpush.v1'
+const NATIVE = Capacitor.isNativePlatform()
+const NewAct = registerPlugin<any>('NewAct')
+
+interface PushConfig {
+  on: boolean
+  /** 后台检查间隔（分钟），系统省电策略下实际会更久 */
+  minutes: number
+}
+
+function read(): PushConfig {
+  try {
+    const raw = localStorage.getItem(KEY)
+    if (raw) {
+      const o = JSON.parse(raw) || {}
+      return {
+        on: o.on !== false,
+        minutes: Math.max(15, Number(o.minutes) || 30)
+      }
+    }
+  } catch {
+    /* 坏数据按默认来 */
+  }
+  return { on: true, minutes: 30 }
+}
+
+export const newPush = reactive<PushConfig>(read())
+
+watch(
+  newPush,
+  (v) => {
+    try {
+      localStorage.setItem(KEY, JSON.stringify({ on: v.on, minutes: v.minutes }))
+    } catch {
+      /* 存不上就回默认值 */
+    }
+    sync()
+  },
+  { deep: true }
+)
+
+/** 当前账号的学院关键词（去掉"学院"后缀，跟 filterActivities 的判定口径一致） */
+function collegeKeys(): string[] {
+  const acc = currentAccount.value
+  const raw = acc?.colleges?.length ? acc.colleges : acc?.college ? [acc.college] : []
+  return raw
+    .map((c) => String(c || '').trim())
+    .filter(Boolean)
+    .map((c) => c.replace(/学院$/, ''))
+}
+
+/** 原生要的载荷：谁、用哪个会话、按什么条件筛、多久看一次 */
+function payload() {
+  const acc = currentAccount.value
+  return {
+    uid: acc?.uid || '',
+    cookie: acc?.cookie || '',
+    on: !!newPush.on && !!acc?.uid,
+    minutes: Math.max(15, Number(newPush.minutes) || 30),
+    filterOn: !!settings.filterEnabled,
+    xq: settings.xq || [],
+    mxdx: settings.mxdx || [],
+    colleges: collegeKeys()
+  }
+}
+
+let syncing = false
+let pending = false
+
+/**
+ * 把当前配置推给原生。没登录、非原生环境直接跳过。
+ * 配置没变时原生侧也只是重写一遍 SP，开销可以忽略。
+ */
+export async function sync(): Promise<void> {
+  if (!NATIVE) return
+  if (syncing) {
+    pending = true
+    return
+  }
+  syncing = true
+  try {
+    await NewAct.configure(payload())
+  } catch {
+    /* 原生插件缺失（旧包）时静默跳过，不影响主流程 */
+  } finally {
+    syncing = false
+    if (pending) {
+      pending = false
+      sync()
+    }
+  }
+}
+
+let lastCheckAt = 0
+
+/**
+ * 检查一次。
+ * `force` 用于用户主动点"立即检查"；回前台自动触发时做 2 分钟节流，
+ * 免得用户在几个页面间来回切就把接口刷爆。
+ */
+export async function checkNow(force = false): Promise<{ ok: boolean; found: number; msg: string }> {
+  if (!NATIVE) return { ok: false, found: 0, msg: '仅 App 内可用' }
+  if (!force && Date.now() - lastCheckAt < 120_000) {
+    return { ok: true, found: 0, msg: '刚刚检查过' }
+  }
+  const granted = await ensurePermission()
+  if (!granted) return { ok: false, found: 0, msg: '没有通知权限，去系统设置里打开' }
+  lastCheckAt = Date.now()
+  await sync()
+  try {
+    const r = await NewAct.checkNow()
+    return { ok: true, found: Number(r?.found) || 0, msg: String(r?.msg || '') }
+  } catch (e: any) {
+    return { ok: false, found: 0, msg: e?.message || '检查失败' }
+  }
+}
+
+/** 关掉推送时顺手取消原生闹钟 */
+export async function stop(): Promise<void> {
+  if (!NATIVE) return
+  try {
+    await NewAct.stop()
+  } catch {
+    /* 忽略 */
+  }
+}
+
+let installed = false
+
+/**
+ * 装好自动同步：
+ * - 账号切换、筛选条件变化 → 重新下发配置
+ * - App 回到前台 → 立即检查一次（后台闹钟可能被系统推迟，回前台是最好的补课时机）
+ * 只在 main.ts 调一次。
+ */
+export function installNewPush() {
+  if (installed) return
+  installed = true
+
+  let timer: any = 0
+  const later = (ms = 1500) => {
+    clearTimeout(timer)
+    timer = setTimeout(() => sync(), ms)
+  }
+
+  watch(
+    [
+      () => settings.filterEnabled,
+      () => JSON.stringify(settings.xq),
+      () => JSON.stringify(settings.mxdx),
+      () => currentAccount.value?.uid || '',
+      // 静默重登会换 cookie，新 cookie 必须尽快下发，否则后台检查会一直判"登录失效"
+      () => currentAccount.value?.cookie || ''
+    ],
+    () => later()
+  )
+
+  onAccountSwitch(() => later(300))
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && newPush.on) {
+        // 回到前台是最好的补课时机（后台闹钟常被系统推迟）。checkNow 内部会先 sync
+        checkNow().catch(() => {})
+      }
+    })
+  }
+
+  // 开关一打开就去要通知权限，别等第一次推送时才发现没授权
+  watch(
+    () => newPush.on,
+    (on) => {
+      if (on) ensurePermission().catch(() => {})
+    }
+  )
+
+  // 冷启动也来一次：登录态是从本地恢复的，原生那边可能还没配置
+  later(2500)
+}
