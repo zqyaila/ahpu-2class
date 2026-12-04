@@ -30,6 +30,8 @@ public class NewActPlugin extends Plugin {
 
     static final String PREFS = "erke_new_act";
     static final String CFG = "cfg";
+    /** 上一次检查的结果（时间/数量/原因），与 cfg 分开存，免得 configure 冲掉 */
+    static final String STATE = "state";
     static final String ACTION_CHECK = "cn.ahpu.erke.NEW_ACT_CHECK";
     /** 闹钟的 requestCode，全 App 只有一个新活动检查闹钟 */
     static final int REQ_CHECK = 2001;
@@ -77,8 +79,8 @@ public class NewActPlugin extends Plugin {
         final Context ctx = getContext();
         if (on) {
             scheduleNext(ctx, minutes);
-            // 第一次开启：立刻跑一次把当前活动记成基线，否则要等 30 分钟才开始生效
-            if (!prefs(ctx).contains("seen_" + uid)) {
+            // 第一次开启：立刻跑一次把当前活动记成基线，否则要等一个间隔才开始生效
+            if (!prefs(ctx).contains("snap_" + uid)) {
                 new Thread(() -> {
                     try {
                         NewActReceiver.runCheck(ctx.getApplicationContext());
@@ -133,8 +135,17 @@ public class NewActPlugin extends Plugin {
         } else {
             ret.put("on", cfg.optBoolean("on", false));
             ret.put("minutes", cfg.optInt("minutes", 30));
-            ret.put("lastAt", cfg.optLong("lastAt", 0));
-            ret.put("lastFound", cfg.optInt("lastFound", 0));
+        }
+        try {
+            String raw = prefs(getContext()).getString(STATE, null);
+            JSONObject st = raw == null ? null : new JSONObject(raw);
+            if (st != null) {
+                ret.put("lastAt", st.optLong("lastAt", 0));
+                ret.put("lastFound", st.optInt("lastFound", 0));
+                ret.put("lastMsg", st.optString("lastMsg", ""));
+            }
+        } catch (Exception ignored) {
+            // 诊断信息读不出来不影响配置
         }
         call.resolve(ret);
     }

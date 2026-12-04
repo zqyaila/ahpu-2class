@@ -11,6 +11,7 @@ import android.os.Build;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -22,23 +23,38 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 新活动推送的执行者：拉一次「可报名」列表 → 按筛选条件过滤 → 和上次见过的比对 →
- * 有新增就发通知（名称 / 级别 / 时间 / 学时）。
+ * 新活动推送的执行者。
  *
- * 判定逻辑必须和前端 `filterActivities()` 一致，否则会出现"列表里看不到的活动却推给我"
- * 或者"明明在筛选范围里却不推"。所以这里严格照抄：
- * 校区 → 面向对象 → 学院（主办方里出现的学院名 vs 我的学院）。
+ * 判定思路就是"上次的快照 vs 这次的快照，差异推给你"：
+ *   1. 拉两路列表（缺一不可）
+ *      - 可报名（type=3）：当前还能报名的全量
+ *      - 最新发布（type=0，按发布时间倒序）：用来发现"报名还没开始"的活动，
+ *        顺手也给 type=3 那些字段残缺的条目补上校区/面向对象/学时
+ *   2. 合成候选集，每条带上状态：u=即将可报名 / e=可报名
+ *   3. 和 SP 里上一次的快照（acid → 名称/级别/时间/学时/状态）逐条对比
+ *   4. 差异分三种，都值得通知：
+ *      - 候选里新出现的「可报名」→ 新活动
+ *      - 候选里新出现的「即将可报名」→ 即将可报名（什么时候开抢）
+ *      - 上次是即将、这次变成可报名 → 开始报名（这条最值钱，等于开抢提醒）
  *
- * 首次运行只建立基线、不推送：装好 App 第一次打开不该被几十条历史活动轰炸。
- * 筛选条件一改也重建基线，否则"放开条件"会瞬间冒出一堆"新"活动。
+ * 两个坑（v3.20 修复）：
+ *   - type=3 不返回 xq/mxdx/hdxs，org.json 的 optString 会把 JSON null 变成字符串
+ *     "null"，于是每条都被判成"别的校区"而全部过滤掉。这里统一走 s()，把
+ *     null / "null" / "" 都当作"不限"，与前端 filterActivities 的 `a.xq || '全部'` 对齐。
+ *   - 首次运行、或筛选条件变了，只记基线不推送（否则一装 App 就被几十条历史活动
+ *     轰炸）。但为了不让"刚改完设置就静默一整轮"，发布时间在最近 2 小时内的仍然推。
  */
 public class NewActReceiver extends BroadcastReceiver {
 
@@ -49,12 +65,17 @@ public class NewActReceiver extends BroadcastReceiver {
     private static final String CHANNEL = "new_activity";
     /** 一次最多发几条独立通知，剩下的合成一条提示，避免刷屏 */
     private static final int MAX_NOTICES = 3;
-    /** 已见集合的上限：只留最近的这么多条，免得 SP 越长越大 */
-    private static final int SEEN_LIMIT = 800;
-    /** 第一页取多少条：新活动都在最新一页，20 条足够覆盖 */
-    private static final int PAGE_SIZE = 20;
+    /** 快照保留多少条：两路各 50，留 400 足够覆盖 */
+    private static final int SNAP_LIMIT = 400;
+    /** 后端每页实际返回 50 条，参数只作提示 */
+    private static final int PAGE_SIZE = 50;
+    /** 建基线时"多新才算新"：最近 2 小时发布的仍然推 */
+    private static final long FRESH_MS = 2 * 3600_000L;
 
     private static final Pattern COLLEGE = Pattern.compile("[\u4e00-\u9fa5]{2,10}学院");
+
+    /** 闹钟线程和前台"立即检查"可能同时进来，串行化避免互相覆盖快照 */
+    private static final Object LOCK = new Object();
 
     public static final class Result {
         public int found;
@@ -96,127 +117,294 @@ public class NewActReceiver extends BroadcastReceiver {
 
     /* ---------------- 主流程 ---------------- */
 
-    /** 拉一次并比对；返回这次新发现的活动数 */
     static Result runCheck(Context ctx) {
+        synchronized (LOCK) {
+            return doCheck(ctx);
+        }
+    }
+
+    private static Result doCheck(Context ctx) {
         Result res = new Result();
         JSONObject cfg = NewActPlugin.loadConfig(ctx);
         if (cfg == null) {
             res.msg = "还没配置";
             return res;
         }
-        String uid = cfg.optString("uid", "");
-        String cookie = cfg.optString("cookie", "");
+        String uid = s(cfg, "uid");
+        String cookie = s(cfg, "cookie");
         if (!cfg.optBoolean("on", false) || uid.isEmpty() || cookie.isEmpty()) {
             res.msg = "推送未开启";
             return res;
         }
 
-        String body = getList(uid, cookie);
-        if (body == null) {
-            res.msg = "网络不可用";
-            return res;
-        }
-        String t = body.trim();
-        if (t.startsWith("<")) {
-            // 返回 HTML＝被重定向到登录页，会话没了。后台换不了会话，只能等用户下次打开 App
-            res.msg = "登录已失效";
-            saveState(ctx, cfg, 0, res.msg);
+        // 两路：可报名（type=3）+ 最新发布前两页（type=0，倒序）
+        // 「即将报名」的活动还没进入 type=3，只能从最新发布里捞
+        Page reg = fetch(url(uid, 3, 0), cookie);
+        Page p0 = fetch(url(uid, 0, 0), cookie);
+        Page p1 = fetch(url(uid, 0, 1), cookie);
+        List<JSONObject> newest = new ArrayList<>();
+        if (p0.items != null) newest.addAll(p0.items);
+        if (p1.items != null) newest.addAll(p1.items);
+        boolean newestOk = p0.items != null || p1.items != null;
+
+        if (reg.items == null && !newestOk) {
+            // 两路都拿不到：大概率是会话失效（被重定向到登录页）
+            String why = "登录已失效".equals(reg.err) || "登录已失效".equals(p0.err)
+                || "登录已失效".equals(p1.err) ? "登录已失效" : "网络不可用";
+            res.msg = why;
+            saveState(ctx, 0, why);
             return res;
         }
 
-        List<JSONObject> all = parse(t);
-        if (all.isEmpty()) {
-            res.msg = "没有可报名活动";
-            saveState(ctx, cfg, 0, res.msg);
-            return res;
+        long now = System.currentTimeMillis();
+        Map<String, Cand> cands = buildCandidates(reg.items, newest, now);
+
+        List<Cand> hits = new ArrayList<>();
+        for (Cand c : cands.values()) {
+            if (matched(c, cfg)) hits.add(c);
         }
 
-        List<JSONObject> hits = new ArrayList<>();
-        for (JSONObject a : all) {
-            if (matched(a, cfg)) hits.add(a);
-        }
-
-        String uidKey = "seen_" + uid;
+        String uidKey = "snap_" + uid;
         String fkKey = "fk_" + uid;
         SharedPreferences sp = NewActPlugin.prefs(ctx);
         String fk = fingerprint(uid, cfg);
 
-        Set<String> seen = readSeen(sp, uidKey);
-        boolean firstTime = !sp.contains(uidKey) || !fk.equals(sp.getString(fkKey, ""));
+        JSONObject old = readSnap(sp, uidKey);
+        boolean firstTime = old == null || !fk.equals(sp.getString(fkKey, ""));
 
-        List<JSONObject> fresh = new ArrayList<>();
-        for (JSONObject a : hits) {
-            String acid = a.optString("acid", "");
-            if (acid.isEmpty()) continue;
-            if (firstTime || !seen.contains(acid)) fresh.add(a);
+        // 某一路失败时，把上次快照里属于这一路的条目带过来，避免"这次没拿到"
+        // 被当成"这些活动都没了"、下一轮又全部重推
+        if (!firstTime) {
+            if (reg.items == null) restore(old, hits, "e");
+            if (!newestOk) restore(old, hits, "u");
         }
 
-        // 更新已见集合：用当前整页重建（比只追加更能清理掉已下架的活动）
-        Set<String> next = new LinkedHashSet<>();
-        for (JSONObject a : all) {
-            String acid = a.optString("acid", "");
-            if (!acid.isEmpty()) next.add(acid);
-        }
-        writeSeen(sp, uidKey, fkKey, fk, next);
-
+        // 差异：新增的可报名 / 新增的即将报名 / 从即将变成开始报名
+        List<Cand> push = new ArrayList<>();
         if (firstTime) {
-            // 基线：不推送，只记下来"这些已经知道了"
-            res.msg = "已记下当前 " + next.size() + " 个活动";
-            saveState(ctx, cfg, 0, res.msg);
+            // 建基线不轰炸，但最近 2 小时发布的还是要推，免得"刚开开关什么都等不到"
+            for (Cand c : hits) {
+                if (c.pubMs > 0 && now - c.pubMs <= FRESH_MS) push.add(c);
+            }
+        } else {
+            for (Cand c : hits) {
+                JSONObject prev = old.optJSONObject(c.acid);
+                if (prev == null) {
+                    push.add(c);
+                } else if ("u".equals(s(prev, "st")) && "e".equals(c.state)) {
+                    c.kind = Cand.KIND_GO;
+                    push.add(c);
+                }
+            }
+        }
+
+        // 先落快照再发通知：通知失败也不会下一轮重复推
+        saveSnap(sp, uidKey, fkKey, fk, hits);
+
+        if (push.isEmpty()) {
+            res.msg = summary(hits.size(), 0, firstTime);
+            saveState(ctx, 0, res.msg);
             return res;
         }
 
-        if (fresh.isEmpty()) {
-            res.msg = "没有新活动";
-            saveState(ctx, cfg, 0, res.msg);
+        // 没有通知权限时发出去也是静默丢弃，与其让人以为"没新活动"，不如说清楚
+        if (!canNotify(ctx)) {
+            res.msg = "有 " + push.size() + " 个新活动，但通知权限没开";
+            saveState(ctx, 0, res.msg);
             return res;
         }
 
-        notifyAll(ctx, fresh);
-        res.found = fresh.size();
-        res.msg = "发现 " + fresh.size() + " 个新活动";
-        saveState(ctx, cfg, fresh.size(), res.msg);
+        notifyAll(ctx, uid, cookie, push);
+        res.found = push.size();
+        res.msg = summary(hits.size(), push.size(), firstTime);
+        saveState(ctx, push.size(), res.msg);
         return res;
     }
 
-    /* ---------------- 筛选（与前端 filterActivities 对齐） ---------------- */
+    private static boolean canNotify(Context ctx) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                return NotificationManagerCompat.from(ctx).areNotificationsEnabled();
+            }
+        } catch (Exception ignored) {
+            // 查不出来就当能发
+        }
+        return true;
+    }
 
-    private static boolean matched(JSONObject a, JSONObject cfg) {
+    /** 某一路这次没拿到：把上次快照里属于这一路的条目带进新快照，避免下一轮全量重推 */
+    private static void restore(JSONObject old, List<Cand> hits, String state) {
+        if (old == null) return;
+        HashSet<String> have = new HashSet<>();
+        for (Cand c : hits) have.add(c.acid);
+        Iterator<String> it = old.keys();
+        while (it.hasNext()) {
+            String acid = it.next();
+            if (have.contains(acid)) continue;
+            JSONObject o = old.optJSONObject(acid);
+            if (o == null || !state.equals(s(o, "st"))) continue;
+            Cand c = new Cand();
+            c.acid = acid;
+            c.name = s(o, "n");
+            c.level = s(o, "lv");
+            c.start = s(o, "t");
+            c.enrolStart = s(o, "es");
+            c.xs = s(o, "xs");
+            c.state = state;
+            c.kind = "u".equals(state) ? Cand.KIND_SOON : Cand.KIND_NEW;
+            hits.add(c);
+        }
+    }
+
+    private static String summary(int hitCount, int pushCount, boolean base) {
+        if (base) return "已记下 " + hitCount + " 个活动";
+        if (pushCount > 0) return "新增 " + pushCount + " 个（范围内 " + hitCount + "）";
+        return "范围内 " + hitCount + " 个 · 无新增";
+    }
+
+    /* ---------------- 候选集 ---------------- */
+
+    /** 一条候选活动：字段可能来自 type=3 或 type=0，缺失的用另一个补 */
+    private static final class Cand {
+        static final String KIND_NEW = "new";
+        static final String KIND_SOON = "soon";
+        static final String KIND_GO = "go";
+
+        String acid = "";
+        String name = "";
+        String level = "";
+        String zzmc = "";
+        String xq = "";
+        String mxdx = "";
+        String xs = "";
+        /** 活动开始时间（通知里显示） */
+        String start = "";
+        /** 报名开始时间 */
+        String enrolStart = "";
+        long pubMs;
+        /** u=即将可报名 / e=可报名 */
+        String state = "e";
+        String kind = KIND_NEW;
+    }
+
+    /**
+     * 合成候选集。
+     * - type=3 是"可报名"的全量，作为骨架
+     * - type=0 是最新 50 条（倒序），① 补字段 ② 提供"报名未开始"的活动
+     * 同一条活动两路都有时，字段优先取 type=0（它有 xq/mxdx/hdxs）。
+     */
+    private static Map<String, Cand> buildCandidates(List<JSONObject> reg,
+                                                     List<JSONObject> newest,
+                                                     long now) {
+        Map<String, JSONObject> full = new LinkedHashMap<>();
+        if (newest != null) {
+            for (JSONObject a : newest) {
+                String acid = s(a, "acid");
+                if (!acid.isEmpty()) full.put(acid, a);
+            }
+        }
+
+        Map<String, Cand> out = new LinkedHashMap<>();
+
+        if (reg != null) {
+            for (JSONObject a : reg) {
+                String acid = s(a, "acid");
+                if (acid.isEmpty()) continue;
+                Cand c = make(acid, a, full.get(acid), now);
+                // 报名已经结束的从"可报名"里剔掉（列表偶尔不下架）
+                if (c == null || "".equals(c.state)) continue;
+                out.put(acid, c);
+            }
+        }
+
+        if (newest != null) {
+            for (JSONObject a : newest) {
+                String acid = s(a, "acid");
+                if (acid.isEmpty()) continue;
+                Cand c = make(acid, a, a, now);
+                if (c == null) continue;
+                // 这里只补充"还没到报名时间"的；已经在报名期的上面已经拿到了
+                if (!"u".equals(c.state)) continue;
+                Cand exist = out.get(acid);
+                if (exist == null) out.put(acid, c);
+            }
+        }
+        return out;
+    }
+
+    private static Cand make(String acid, JSONObject base, JSONObject full, long now) {
+        JSONObject g = full != null ? full : base;
+        Cand c = new Cand();
+        c.acid = acid;
+        c.name = first(g, base, "name");
+        c.level = first(g, base, "hdjbmc");
+        c.zzmc = first(g, base, "zzmc");
+        c.xq = first(g, base, "xq");
+        c.mxdx = first(g, base, "mxdx");
+        c.xs = num(g, "hdxs");
+        if (c.xs.isEmpty() && g != base) c.xs = num(base, "hdxs");
+        c.start = first(g, base, "startdatetime");
+        c.enrolStart = first(g, base, "enrolstartdatetime");
+        String enrolEnd = first(g, base, "enrolenddatetime");
+        c.pubMs = parseMs(first(g, base, "pubdatetime"));
+
+        c.state = phaseOf(c.enrolStart, enrolEnd, now);
+        c.kind = "u".equals(c.state) ? Cand.KIND_SOON : Cand.KIND_NEW;
+        if (c.acid.isEmpty()) return null;
+        return c;
+    }
+
+    /** 空串表示"已结束或无效"，u=未开始报名，e=可报名 */
+    private static String phaseOf(String es, String ee, long now) {
+        long e = parseMs(ee);
+        if (e > 0 && e < now) return "";
+        long s = parseMs(es);
+        if (s > 0 && s > now) return "u";
+        return "e";
+    }
+
+    private static String first(JSONObject a, JSONObject b, String key) {
+        String v = s(a, key);
+        if (!v.isEmpty()) return v;
+        return s(b, key);
+    }
+
+    /* ---------------- 筛选（与前端 filterActivities 同口径） ---------------- */
+
+    private static boolean matched(Cand c, JSONObject cfg) {
         if (!cfg.optBoolean("filterOn", true)) return true;
 
-        // 校区
+        // 校区：空 / "全部" 都表示不限。type=3 缺字段时读出来是空 -> 放行
         List<String> xq = listOf(cfg, "xq");
         if (!xq.isEmpty()) {
-            String v = a.optString("xq", "全部");
-            if (!"全部".equals(v) && !xq.contains(v)) return false;
+            String v = c.xq;
+            if (!v.isEmpty() && !"全部".equals(v) && !xq.contains(v)) return false;
         }
 
         // 面向对象
         List<String> mxdx = listOf(cfg, "mxdx");
-        String mx = a.optString("mxdx", "");
-        if (!mxdx.isEmpty() && !mx.isEmpty() && !mxdx.contains(mx)) return false;
+        if (!mxdx.isEmpty() && !c.mxdx.isEmpty() && !mxdx.contains(c.mxdx)) return false;
 
         // 学院：全体学生不限；其余按主办方里出现的学院名判定
         List<String> colleges = listOf(cfg, "colleges");
         if (colleges.isEmpty()) return true;
-        if ("全体学生".equals(mx)) return true;
+        if ("全体学生".equals(c.mxdx)) return true;
 
-        String org = a.optString("zzmc", "");
-        Matcher m = COLLEGE.matcher(org);
+        Matcher m = COLLEGE.matcher(c.zzmc);
         if (m.find()) {
             String orgCollege = m.group();
-            for (String c : colleges) {
-                if (!c.isEmpty() && orgCollege.contains(c)) return true;
+            for (String col : colleges) {
+                if (!col.isEmpty() && orgCollege.contains(col)) return true;
             }
             return false; // 别的学院办的，我报不了
         }
-        // 主办方不是学院（班级 / 部门 / 社团）：内部成员与我无关，其余保留
-        return !"内部成员".equals(mx);
+        // 主办方不是学院（班级 / 部门 / 社团）
+        return !"内部成员".equals(c.mxdx);
     }
 
     /* ---------------- 通知 ---------------- */
 
-    private static void notifyAll(Context ctx, List<JSONObject> fresh) {
+    private static void notifyAll(Context ctx, String uid, String cookie, List<Cand> push) {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
@@ -225,34 +413,37 @@ public class NewActReceiver extends BroadcastReceiver {
                 NotificationChannel ch = new NotificationChannel(
                     CHANNEL, "新活动", NotificationManager.IMPORTANCE_HIGH
                 );
-                ch.setDescription("筛选范围内出现了新的可报名活动");
+                ch.setDescription("筛选范围内出现了新的可报名 / 即将报名活动");
                 nm.createNotificationChannel(ch);
             }
 
-            int n = Math.min(fresh.size(), MAX_NOTICES);
+            int n = Math.min(push.size(), MAX_NOTICES);
             for (int i = 0; i < n; i++) {
-                JSONObject a = fresh.get(i);
-                String acid = a.optString("acid", "");
-                String name = a.optString("name", "未命名活动");
-                String level = a.optString("hdjbmc", "");
-                String when = fmtTime(a.optString("startdatetime", ""));
-                String xs = numText(a, "hdxs");
+                Cand c = push.get(i);
+                // 学时只有详情里一定有，只给要推的这几条补，避免无谓请求
+                if (c.xs.isEmpty()) c.xs = detailXs(uid, cookie, c.acid);
 
-                StringBuilder sb = new StringBuilder(name);
-                if (!when.isEmpty() || !xs.isEmpty()) {
-                    sb.append('\n');
-                    sb.append(when);
-                    if (!when.isEmpty() && !xs.isEmpty()) sb.append(" · ");
-                    if (!xs.isEmpty()) sb.append(xs).append(" 学时");
+                String title;
+                if (Cand.KIND_GO.equals(c.kind)) title = join("开始报名", c.level);
+                else if ("u".equals(c.state)) title = join("即将可报名", c.level);
+                else title = join("新活动", c.level);
+
+                // 即将报名的，用户最关心"什么时候开抢"，就把报名时间放前面
+                String when = "u".equals(c.state) && !c.enrolStart.isEmpty()
+                    ? "报名 " + fmtTime(c.enrolStart)
+                    : fmtTime(c.start);
+
+                StringBuilder text = new StringBuilder(c.name);
+                if (!when.isEmpty() || !c.xs.isEmpty()) {
+                    text.append('\n').append(when);
+                    if (!when.isEmpty() && !c.xs.isEmpty()) text.append(" · ");
+                    if (!c.xs.isEmpty()) text.append(c.xs).append(" 学时");
                 }
-
-                post(nm, ctx, acid, "新活动 · " + (level.isEmpty() ? "校级" : level), sb.toString());
+                post(nm, ctx, c.acid + "·" + c.kind, c.acid, title, text.toString());
             }
 
-            if (fresh.size() > n) {
-                // 多出来的不逐条推，但至少留个入口，别让人以为只有这几条。
-                // id 用固定串，避免和上面某条活动的通知互相覆盖
-                postRaw(nm, ctx, "more", "还有 " + (fresh.size() - n) + " 个新活动",
+            if (push.size() > n) {
+                post(nm, ctx, "more", "", "还有 " + (push.size() - n) + " 个新活动",
                     "打开 App 就能看到完整的可报名列表");
             }
         } catch (Exception e) {
@@ -260,16 +451,15 @@ public class NewActReceiver extends BroadcastReceiver {
         }
     }
 
-    private static void post(NotificationManager nm, Context ctx, String acid,
-                             String title, String text) {
-        postRaw(nm, ctx, acid, title, text);
+    private static String join(String a, String b) {
+        return b == null || b.isEmpty() ? a : a + " · " + b;
     }
 
-    private static void postRaw(NotificationManager nm, Context ctx, String tag,
-                                String title, String text) {
+    private static void post(NotificationManager nm, Context ctx, String tag, String acid,
+                             String title, String text) {
         Intent open = new Intent(ctx, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        open.putExtra("acid", tag);
+        if (acid != null && !acid.isEmpty()) open.putExtra("acid", acid);
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) piFlags |= PendingIntent.FLAG_IMMUTABLE;
         PendingIntent pi = PendingIntent.getActivity(ctx, tag.hashCode(), open, piFlags);
@@ -288,14 +478,15 @@ public class NewActReceiver extends BroadcastReceiver {
 
     /* ---------------- 存储 ---------------- */
 
+    /** 快照指纹：筛选条件变了就重建基线，避免"放开条件"瞬间冒出几十条"新"活动 */
     private static String fingerprint(String uid, JSONObject cfg) {
         return uid + "|" + (cfg.optBoolean("filterOn", true) ? 1 : 0)
-            + "|" + join(listOf(cfg, "xq"))
-            + "|" + join(listOf(cfg, "mxdx"))
-            + "|" + join(listOf(cfg, "colleges"));
+            + "|" + joinList(listOf(cfg, "xq"))
+            + "|" + joinList(listOf(cfg, "mxdx"))
+            + "|" + joinList(listOf(cfg, "colleges"));
     }
 
-    private static String join(List<String> list) {
+    private static String joinList(List<String> list) {
         StringBuilder sb = new StringBuilder();
         for (String s : list) {
             if (sb.length() > 0) sb.append(',');
@@ -304,43 +495,48 @@ public class NewActReceiver extends BroadcastReceiver {
         return sb.toString();
     }
 
-    private static Set<String> readSeen(SharedPreferences sp, String key) {
-        Set<String> out = new LinkedHashSet<>();
+    private static JSONObject readSnap(SharedPreferences sp, String key) {
         try {
             String raw = sp.getString(key, null);
-            if (raw == null) return out;
-            JSONArray arr = new JSONArray(raw);
-            for (int i = 0; i < arr.length(); i++) {
-                String s = arr.optString(i, "");
-                if (!s.isEmpty()) out.add(s);
-            }
-        } catch (Exception ignored) {
-            // 脏数据当作没见过，最多多推一次
+            if (raw == null || raw.trim().isEmpty()) return null;
+            // 旧版本存的是纯 acid 数组，结构不同，当作没有基线重建
+            if (raw.trim().startsWith("[")) return null;
+            return new JSONObject(raw);
+        } catch (Exception e) {
+            return null;
         }
-        return out;
     }
 
-    private static void writeSeen(SharedPreferences sp, String seenKey, String fkKey,
-                                  String fk, Set<String> seen) {
+    private static void saveSnap(SharedPreferences sp, String seenKey, String fkKey,
+                                 String fk, List<Cand> hits) {
         try {
-            JSONArray arr = new JSONArray();
+            JSONObject out = new JSONObject();
             int i = 0;
-            for (String s : seen) {
-                if (i++ >= SEEN_LIMIT) break;
-                arr.put(s);
+            for (Cand c : hits) {
+                if (i++ >= SNAP_LIMIT) break;
+                JSONObject o = new JSONObject();
+                o.put("n", c.name);
+                o.put("lv", c.level);
+                o.put("t", c.start);
+                o.put("es", c.enrolStart);
+                o.put("xs", c.xs);
+                o.put("st", c.state);
+                out.put(c.acid, o);
             }
-            sp.edit().putString(seenKey, arr.toString()).putString(fkKey, fk).apply();
+            sp.edit().putString(seenKey, out.toString()).putString(fkKey, fk).apply();
         } catch (Exception ignored) {
             // 写不进去下次会重复推，不影响功能
         }
     }
 
-    private static void saveState(Context ctx, JSONObject cfg, int found, String msg) {
+    /** 检查结果单独存，避免 configure() 重写 cfg 时把诊断信息冲掉 */
+    private static void saveState(Context ctx, int found, String msg) {
         try {
-            cfg.put("lastAt", System.currentTimeMillis());
-            cfg.put("lastFound", found);
-            cfg.put("lastMsg", msg == null ? "" : msg);
-            NewActPlugin.prefs(ctx).edit().putString(NewActPlugin.CFG, cfg.toString()).apply();
+            JSONObject st = new JSONObject();
+            st.put("lastAt", System.currentTimeMillis());
+            st.put("lastFound", found);
+            st.put("lastMsg", msg == null ? "" : msg);
+            NewActPlugin.prefs(ctx).edit().putString(NewActPlugin.STATE, st.toString()).apply();
         } catch (Exception ignored) {
             // 只是诊断信息
         }
@@ -348,13 +544,54 @@ public class NewActReceiver extends BroadcastReceiver {
 
     /* ---------------- 拉列表 / 解析 ---------------- */
 
-    private static String getList(String uid, String cookie) {
+    private static String url(String uid, int type, int page) {
+        return HOST + "/wxController/ActivityForStu?edt=&hdxs=" + PAGE_SIZE
+            + "&type=" + type + "&pageIndex=" + page + "&userId=" + enc(uid);
+    }
+
+    /** 一页数据；items==null 表示这次不可用（网络失败 / 登录失效 / 接口报错） */
+    private static final class Page {
+        List<JSONObject> items;
+        String err = "";
+    }
+
+    private static Page fetch(String url, String cookie) {
+        Page p = new Page();
+        String body = get(url, cookie);
+        if (body == null) {
+            p.err = "网络不可用";
+            return p;
+        }
+        String t = body.trim();
+        if (t.isEmpty()) {
+            p.err = "网络不可用";
+            return p;
+        }
+        if (t.startsWith("<")) {
+            // 返回 HTML＝被重定向到登录页
+            p.err = "登录已失效";
+            return p;
+        }
         try {
-            String q = "/wxController/ActivityForStu?edt=&hdxs=" + PAGE_SIZE
-                + "&type=3&pageIndex=0&userId=" + URLEncoder.encode(uid, "UTF-8");
-            return get(HOST + q, cookie);
+            JSONObject json = new JSONObject(t);
+            if (json.optInt("code", -1) != 200) {
+                p.err = "接口返回异常";
+                return p;
+            }
+            List<JSONObject> out = new ArrayList<>();
+            JSONArray data = json.optJSONArray("data");
+            if (data != null) {
+                for (int i = 0; i < data.length(); i++) {
+                    JSONObject a = data.optJSONObject(i);
+                    if (a != null && !s(a, "acid").isEmpty()) out.add(a);
+                }
+            }
+            p.items = out;
+            return p;
         } catch (Exception e) {
-            return null;
+            Log.w(TAG, "parse failed", e);
+            p.err = "接口返回异常";
+            return p;
         }
     }
 
@@ -388,21 +625,72 @@ public class NewActReceiver extends BroadcastReceiver {
         }
     }
 
-    private static List<JSONObject> parse(String body) {
-        List<JSONObject> out = new ArrayList<>();
+    /** 学时只在详情里有（列表的 type=3 缺这个字段），推之前给这几条补一下 */
+    private static String detailXs(String uid, String cookie, String acid) {
         try {
-            JSONObject json = new JSONObject(body);
-            if (json.optInt("code", -1) != 200) return out;
-            JSONArray data = json.optJSONArray("data");
-            if (data == null) return out;
-            for (int i = 0; i < data.length(); i++) {
-                JSONObject a = data.optJSONObject(i);
-                if (a != null && !a.optString("acid", "").isEmpty()) out.add(a);
-            }
+            String body = get(HOST + "/wxController/getActivity?acid=" + enc(acid)
+                + "&openId=" + enc(uid), cookie);
+            if (body == null) return "";
+            String t = body.trim();
+            if (t.isEmpty() || t.startsWith("<")) return "";
+            JSONObject j = new JSONObject(t);
+            if (j.optInt("code", -1) != 200) return "";
+            JSONObject data = j.optJSONObject("data");
+            if (data == null) return "";
+            JSONObject ac = data.optJSONObject("ac");
+            if (ac == null) ac = data;
+            String v = num(ac, "HDXS");
+            if (v.isEmpty()) v = num(ac, "hdxs");
+            return v;
         } catch (Exception e) {
-            Log.w(TAG, "parse failed", e);
+            return "";
         }
-        return out;
+    }
+
+    /* ---------------- 小工具 ---------------- */
+
+    /**
+     * 安全取字符串：JSON null / 字面量"null" / 缺字段 一律当空串。
+     * org.json 的 optString 会把 JSON null 转成 "null"，正是旧版筛选全灭的原因。
+     */
+    private static String s(JSONObject o, String key) {
+        if (o == null || key == null) return "";
+        try {
+            Object v = o.opt(key);
+            if (v == null || v == JSONObject.NULL) return "";
+            String str = String.valueOf(v).trim();
+            if ("null".equalsIgnoreCase(str)) return "";
+            return str;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** hdxs 可能是 2 / 2.0 / "2"，统一成 "2"；取不到返回空串 */
+    private static String num(JSONObject o, String key) {
+        if (o == null) return "";
+        try {
+            Object v = o.opt(key);
+            if (v == null || v == JSONObject.NULL) return "";
+            double d = Double.parseDouble(String.valueOf(v).trim());
+            if (d <= 0) return "";
+            if (d == Math.floor(d)) return String.valueOf((long) d);
+            return String.valueOf(d);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static long parseMs(String v) {
+        if (v == null) return 0;
+        String t = v.trim();
+        if (t.length() < 19) return 0;
+        try {
+            SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA);
+            return f.parse(t.substring(0, 19)).getTime();
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     /** "2026-06-05 14:00:00" → "6月5日 14:00" */
@@ -418,12 +706,12 @@ public class NewActReceiver extends BroadcastReceiver {
         }
     }
 
-    /** hdxs 可能是 2 / 2.0 / "2"，统一成 "2" */
-    private static String numText(JSONObject a, String key) {
-        double d = a.optDouble(key, -1);
-        if (d < 0) return "";
-        if (d == Math.floor(d)) return String.valueOf((long) d);
-        return String.valueOf(d);
+    private static String enc(String v) {
+        try {
+            return URLEncoder.encode(v == null ? "" : v, "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private static List<String> listOf(JSONObject cfg, String key) {
@@ -431,8 +719,10 @@ public class NewActReceiver extends BroadcastReceiver {
         JSONArray arr = cfg.optJSONArray(key);
         if (arr == null) return out;
         for (int i = 0; i < arr.length(); i++) {
-            String s = arr.optString(i, "");
-            if (!s.isEmpty()) out.add(s);
+            String v = arr.optString(i, "");
+            if (v != null && !v.trim().isEmpty() && !"null".equalsIgnoreCase(v.trim())) {
+                out.add(v.trim());
+            }
         }
         return out;
     }

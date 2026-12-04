@@ -28,7 +28,7 @@ async function doCheckNew() {
   newPushMsg.value = ''
   try {
     const r = await checkNewNow(true)
-    newPushMsg.value = r.ok ? (r.found ? `新 ${r.found} 个` : '暂无新的') : r.msg
+    newPushMsg.value = r.ok ? (r.found ? `新 ${r.found} 个` : r.msg || '暂无新的') : r.msg
   } finally {
     checkingNew.value = false
     setTimeout(() => (newPushMsg.value = ''), 5000)
@@ -383,8 +383,8 @@ function doReset() {
           </label>
         </div>
         <p class="sec-desc">
-          筛选范围内冒出新活动时推一条通知，带活动名称、级别、时间和学时。
-          后台约每 {{ newPush.minutes }} 分钟看一次，系统省电策略下可能更久。
+          筛选范围内出现「可报名」或「即将可报名」的新活动时推一条通知，带活动名称、级别、时间和学时。
+          后台约每 {{ newPush.minutes }} 分钟拿一次最新列表跟上次对比，差异才推；系统省电策略下可能更久。
         </p>
 
         <div class="num-row">
@@ -399,8 +399,9 @@ function doReset() {
         </button>
 
         <p class="sec-desc">
-          只统计「可报名」里符合你筛选条件的活动。第一次开启会把当前活动记为已知，
-          不会一下子推几十条；改了筛选条件也会重新记一遍底。
+          两类都会盯：已经能报名的、以及报名还没开始但已发布的（会告诉你什么时候开抢）。
+          第一次开启或改了筛选条件，只把当前活动记成已知，不会一下子推几十条；
+          之后只在出现新面孔、或某个活动刚开放报名时才推。
         </p>
       </section>
 

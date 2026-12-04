@@ -6,8 +6,12 @@
  * 所以这里只负责**把判定所需的一切喂给原生**——当前账号的 cookie、筛选条件、
  * 检查间隔——真正拉列表、比对、发通知都在原生做。
  *
- * 好处是"已见活动"只有一份（原生 SharedPreferences），不会出现前台和后台
+ * 好处是"上次的快照"只有一份（原生 SharedPreferences），不会出现前台和后台
  * 各记一套、互相把对方推过的又推一遍。
+ *
+ * 原生那一侧的判定口径（v3.20 起）：
+ *   拉「可报名」+「最新发布」两路 → 合成候选集 → 和上次快照逐条 diff →
+ *   新增的推；上次还是"即将报名"、这次变成"可报名"的，也推（等于开抢提醒）。
  */
 import { reactive, watch } from 'vue'
 import { Capacitor, registerPlugin } from '@capacitor/core'
@@ -190,6 +194,9 @@ export function installNewPush() {
       if (on) ensurePermission().catch(() => {})
     }
   )
+
+  // 推送是默认开启的，watch 不会因为初始值 true 而触发，所以这里补一次
+  if (newPush.on) ensurePermission().catch(() => {})
 
   // 冷启动也来一次：登录态是从本地恢复的，原生那边可能还没配置
   later(2500)
