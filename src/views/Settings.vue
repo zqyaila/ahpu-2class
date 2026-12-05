@@ -7,7 +7,7 @@ import { LocalNotifications } from '@capacitor/local-notifications'
 import { settings, resetSettings, humanMinutes } from '@/store/settings'
 import { currentAccount, setAccountProfile } from '@/store/account'
 import CoEnrolPicker from '@/components/CoEnrolPicker.vue'
-import { newPush, checkNow as checkNewNow } from '@/newPush'
+import { newPush, checkNow as checkNewNow, channelState, openSystemNotificationSettings } from '@/newPush'
 import { extractColleges, knownOrgNames } from '@/data/colleges'
 import { ensureChannel, pendingList as fetchPending, type PendingItem } from '@/notify'
 import { fetchLatestRelease, compareVersion, formatSize } from '@/api/update'
@@ -21,6 +21,28 @@ const AppUpdate = registerPlugin<any>('AppUpdate')
 /* ---------- 新活动推送 ---------- */
 const checkingNew = ref(false)
 const newPushMsg = ref('')
+/** 渠道重要性：4/5 才会在顶部弹横幅，3 只进通知栏，2 以下静默 */
+const chImportance = ref(-1)
+const chEnabled = ref(true)
+const isNative = Capacitor.isNativePlatform()
+
+/** 横幅有没有弹，取决于系统里这个渠道的等级和「悬浮通知」开关，读出来直说 */
+const chState = computed(() => {
+  if (!isNative) return { tone: '', text: '' }
+  if (!chEnabled.value) return { tone: 'warn', text: '系统通知被关掉了，点右边去打开' }
+  if (chImportance.value >= 4) return { tone: 'ok', text: '通知等级：高（会从顶部弹出）' }
+  if (chImportance.value === 3)
+    return { tone: 'warn', text: '通知等级被降成「默认」，只会进通知栏，不会弹横幅' }
+  if (chImportance.value > 0) return { tone: 'warn', text: '通知被静音了，去系统里调回「高」' }
+  return { tone: '', text: '' }
+})
+
+async function refreshChannel() {
+  const s = await channelState()
+  if (!s) return
+  chEnabled.value = s.enabled
+  chImportance.value = s.importance
+}
 
 async function doCheckNew() {
   if (checkingNew.value) return
@@ -31,6 +53,7 @@ async function doCheckNew() {
     newPushMsg.value = r.ok ? (r.found ? `新 ${r.found} 个` : r.msg || '暂无新的') : r.msg
   } finally {
     checkingNew.value = false
+    refreshChannel()
     setTimeout(() => (newPushMsg.value = ''), 5000)
   }
 }
@@ -143,6 +166,7 @@ async function askPerm() {
 }
 
 onMounted(refreshPerm)
+onMounted(refreshChannel)
 
 /* ---------- 学院 ---------- */
 const myColleges = computed<string[]>(() => {
@@ -398,10 +422,24 @@ function doReset() {
           <span class="arrow">{{ newPushMsg || '›' }}</span>
         </button>
 
+        <button
+          v-if="isNative && chState.text"
+          class="link-row"
+          @click="openSystemNotificationSettings"
+        >
+          <span :class="{ 'ch-warn': chState.tone === 'warn' }">{{ chState.text }}</span>
+          <span class="arrow">去设置 ›</span>
+        </button>
+
         <p class="sec-desc">
           两类都会盯：已经能报名的、以及报名还没开始但已发布的（会告诉你什么时候开抢）。
           第一次开启或改了筛选条件，只把当前活动记成已知，不会一下子推几十条；
           之后只在出现新面孔、或某个活动刚开放报名时才推。
+        </p>
+        <p class="sec-desc">
+          想让它像聊天软件那样从顶部弹出，还需要在系统里把「新活动」这个通知类别设成
+          「高」或打开「悬浮通知 / 横幅」。系统里改过的渠道，App 这边没法替你改回去，
+          上面那行会如实告诉你当前是什么状态。
         </p>
       </section>
 
@@ -921,6 +959,11 @@ function doReset() {
 }
 
 .link-row.danger {
+  color: var(--md-error);
+}
+
+/* 渠道被系统降级时的提示：比普通说明更显眼，但不至于像报错 */
+.ch-warn {
   color: var(--md-error);
 }
 

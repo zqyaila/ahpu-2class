@@ -146,6 +146,38 @@ export async function stop(): Promise<void> {
   }
 }
 
+export interface ChannelState {
+  /** 系统里的总通知开关 */
+  enabled: boolean
+  /** 渠道重要性：4/5 = 会弹横幅；3 = 只进通知栏；2 以下 = 静默；-1 = 还没建出来 */
+  importance: number
+}
+
+/**
+ * 读通知渠道的真实状态。
+ * 横幅（QQ 那种顶部弹出）不只看代码里的 IMPORTANCE_HIGH——渠道一旦创建，
+ * 用户在系统里改过就按系统的来，代码再改 importance 也不生效，只能读出来告诉他。
+ */
+export async function channelState(): Promise<ChannelState | null> {
+  if (!NATIVE) return null
+  try {
+    const r = await NewAct.channelState()
+    return { enabled: r?.enabled !== false, importance: Number(r?.importance ?? -1) }
+  } catch {
+    return null
+  }
+}
+
+/** 跳到系统里的本应用通知设置（开「悬浮通知 / 横幅」用） */
+export async function openSystemNotificationSettings(): Promise<void> {
+  if (!NATIVE) return
+  try {
+    await NewAct.openNotificationSettings()
+  } catch {
+    /* 忽略 */
+  }
+}
+
 let installed = false
 
 /**

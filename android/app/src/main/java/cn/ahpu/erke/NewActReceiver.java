@@ -1,5 +1,6 @@
 package cn.ahpu.erke;
 
+import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -62,7 +63,13 @@ public class NewActReceiver extends BroadcastReceiver {
     private static final String HOST = "http://2ndc.ahpu.edu.cn";
     private static final String UA =
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
-    private static final String CHANNEL = "new_activity";
+    /**
+     * 渠道 id 升到 v2：Android 的渠道一旦创建，代码再改 importance 就不再生效。
+     * 上一版渠道在系统里被调成"无声/不横幅"的话永远救不回来，换个新 id 才能
+     * 以 HIGH 重新创建（删掉旧渠道，免得设置里出现两个「新活动」）。
+     */
+    static final String CHANNEL = "new_activity_v2";
+    private static final String CHANNEL_OLD = "new_activity";
     /** 一次最多发几条独立通知，剩下的合成一条提示，避免刷屏 */
     private static final int MAX_NOTICES = 3;
     /** 快照保留多少条：两路各 50，留 400 足够覆盖 */
@@ -404,18 +411,41 @@ public class NewActReceiver extends BroadcastReceiver {
 
     /* ---------------- 通知 ---------------- */
 
+    /**
+     * 确保通知渠道存在（以 IMPORTANCE_HIGH 创建）。
+     * 顺带删掉旧渠道：Android 的渠道一旦创建，代码再改 importance 就不再生效，
+     * 上一版被用户在系统里调成"无声/不横幅"的话永远救不回来，只能换 id 重来。
+     */
+    static void ensureChannel(Context ctx) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+
+            NotificationChannel dead = nm.getNotificationChannel(CHANNEL_OLD);
+            if (dead != null) nm.deleteNotificationChannel(CHANNEL_OLD);
+
+            NotificationChannel ch = new NotificationChannel(
+                CHANNEL, "新活动", NotificationManager.IMPORTANCE_HIGH
+            );
+            ch.setDescription("筛选范围内出现了新的可报名 / 即将报名活动");
+            // 横幅（heads-up）还取决于系统里的「悬浮通知」开关，这里把能设的都设满
+            ch.enableVibration(true);
+            ch.setVibrationPattern(new long[]{0, 300, 160, 300});
+            ch.setShowBadge(true);
+            ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            nm.createNotificationChannel(ch);
+        } catch (Exception e) {
+            Log.w(TAG, "channel failed", e);
+        }
+    }
+
     private static void notifyAll(Context ctx, String uid, String cookie, List<Cand> push) {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                NotificationChannel ch = new NotificationChannel(
-                    CHANNEL, "新活动", NotificationManager.IMPORTANCE_HIGH
-                );
-                ch.setDescription("筛选范围内出现了新的可报名 / 即将报名活动");
-                nm.createNotificationChannel(ch);
-            }
+            ensureChannel(ctx);
 
             int n = Math.min(push.size(), MAX_NOTICES);
             for (int i = 0; i < n; i++) {
@@ -470,7 +500,15 @@ public class NewActReceiver extends BroadcastReceiver {
             .setContentText(text)
             .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            // 以下几条都是为了让它在顶部横幅弹出，而不是只静静躺在通知栏：
+            // CATEGORY_MESSAGE 会被系统当作"消息类"，多数 ROM 更愿意弹横幅；
+            // 声音/震动交给渠道，但旧系统（Android 8 以下）只认 defaults
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
             .setContentIntent(pi);
 
         nm.notify(tag.hashCode(), b.build());

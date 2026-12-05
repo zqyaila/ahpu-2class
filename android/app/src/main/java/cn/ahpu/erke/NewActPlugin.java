@@ -1,11 +1,17 @@
 package cn.ahpu.erke;
 
 import android.app.AlarmManager;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Build;
+import android.provider.Settings;
+
+import androidx.core.app.NotificationManagerCompat;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -78,6 +84,8 @@ public class NewActPlugin extends Plugin {
 
         final Context ctx = getContext();
         if (on) {
+            // 先把渠道建出来：设置页要能立刻读到它的真实等级（横幅开没开）
+            NewActReceiver.ensureChannel(ctx);
             scheduleNext(ctx, minutes);
             // 第一次开启：立刻跑一次把当前活动记成基线，否则要等一个间隔才开始生效
             if (!prefs(ctx).contains("snap_" + uid)) {
@@ -123,6 +131,66 @@ public class NewActPlugin extends Plugin {
     public void stop(PluginCall call) {
         cancel(getContext());
         call.resolve();
+    }
+
+    /**
+     * 当前通知渠道的状态。importance=4 才代表"会弹横幅"，
+     * 用户在系统里把「新活动」调成静默的话这里读出来就是 2/3，界面上可以直说。
+     */
+    @PluginMethod
+    public void channelState(PluginCall call) {
+        JSObject ret = new JSObject();
+        int importance = -1;
+        boolean enabled = true;
+        try {
+            enabled = NotificationManagerCompat.from(getContext()).areNotificationsEnabled();
+        } catch (Exception ignored) {
+            // 查不出来按"开着"处理
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationManager nm = (NotificationManager)
+                    getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    NotificationChannel ch = nm.getNotificationChannel(NewActReceiver.CHANNEL);
+                    if (ch != null) importance = ch.getImportance();
+                }
+            }
+        } catch (Exception ignored) {
+            // 渠道还没建出来时保持 -1
+        }
+        ret.put("enabled", enabled);
+        ret.put("importance", importance);
+        call.resolve(ret);
+    }
+
+    /** 跳到系统里的本应用通知设置，让用户自己把「悬浮通知 / 横幅」打开 */
+    @PluginMethod
+    public void openNotificationSettings(PluginCall call) {
+        Context ctx = getContext();
+        try {
+            Intent i;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                i.putExtra(Settings.EXTRA_APP_PACKAGE, ctx.getPackageName());
+            } else {
+                i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                i.setData(Uri.parse("package:" + ctx.getPackageName()));
+            }
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            call.resolve();
+        } catch (Exception e) {
+            try {
+                Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                i.setData(Uri.parse("package:" + ctx.getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+                call.resolve();
+            } catch (Exception e2) {
+                call.reject("打不开系统设置: " + e2.getMessage());
+            }
+        }
     }
 
     @PluginMethod
