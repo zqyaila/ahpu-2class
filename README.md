@@ -6,8 +6,7 @@
 
 ## 下载
 
-- 最新版：https://github.com/zqyaila/ahpu-2class/releases/latest
-- 备用直链：https://2.lsla.top/downloads/erke-v3.21.4.apk
+最新版：https://github.com/zqyaila/ahpu-2class/releases/latest
 
 ## 安装
 
@@ -15,5 +14,5 @@
 
 ## 更新
 
-App 里「设置 → 检查更新」会提示新版本。3.21.4 起优先从 2.lsla.top 取，
-取不到才回落到本仓库的 Release。
+App 里「设置 → 检查更新」读本仓库的 Release 拿版本号，有新版会弹窗，
+点「更新」跳到系统浏览器下载安装包。
